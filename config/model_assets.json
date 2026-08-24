@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "backends": {
+    "edgetam": {
+      "revision": "7711e012a30a2402c4eaab637bdb00a521302c91",
+      "assets": [
+        {
+          "name": "EdgeTAM checkpoint",
+          "path": "edgetam/edgetam.pt",
+          "url": "https://raw.githubusercontent.com/facebookresearch/EdgeTAM/7711e012a30a2402c4eaab637bdb00a521302c91/checkpoints/edgetam.pt",
+          "size_bytes": 56116523,
+          "sha256": "ed2d4850b8792c239689b043c47046ec239b6e808a3d9b6ae676c803fd8780df"
+        },
+        {
+          "name": "MediaPipe Hand Landmarker task",
+          "path": "mediapipe/hand_landmarker.task",
+          "url": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          "size_bytes": 7819105,
+          "sha256": "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+        }
+      ]
+    }
+  }
+}
