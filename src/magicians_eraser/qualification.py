@@ -28,6 +28,7 @@ class QualificationEnvironment:
     backend_revision: str
     python_version: str
     dependency_versions: Mapping[str, str]
+    model_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,10 @@ class QualificationReport:
     identity_preserved: bool
     blockers: tuple[str, ...]
     environment: QualificationEnvironment
+    dropped_capture_frames: int
+    dropped_inference_frames: int
+    acquisition_retries: int | None
+    severe_unrelated_region_erasure: bool | None
 
 
 class LiveFrameSource(Protocol):
@@ -259,6 +264,10 @@ class LiveQualificationSession:
             identity_preserved=configuration.identity_preserved,
             blockers=blockers,
             environment=self._environment,
+            dropped_capture_frames=int(getattr(self._source, "dropped_capture_frames", 0)),
+            dropped_inference_frames=0,
+            acquisition_retries=None,
+            severe_unrelated_region_erasure=None,
         )
 
 

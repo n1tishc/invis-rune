@@ -2,9 +2,10 @@
 
 Magician's Eraser is a local, fixed-camera illusion that makes one moving physical
 Target disappear from the displayed scene. Tickets 01 and 02 provide the explicit
-EdgeTAM setup and recorded propagation. Ticket 03 adds an evidence-gated live M2
-qualification command. Its measured outcome is blocked: neither supported temporal
-backend reaches the required 15 displayed FPS on the tested M2.
+EdgeTAM setup and recorded propagation. The revised Ticket 03 proves the independent
+Clean Plate renderer at 720p while retaining the earlier live M2 tracker bakeoff as
+blocked engineering evidence: neither supported temporal backend reached the required
+15 displayed FPS on the tested M2.
 
 ## Prepare the pinned environment
 
@@ -111,6 +112,72 @@ neighbor mask resizing. Its proposal, initialization, tracking, Reset, and clean
 surface exposes NumPy application values only; EdgeTAM predictors, tensors, and
 inference state stay inside the backend adapter.
 
+## Prove fixed-camera Clean Plate compositing
+
+The compositor accepts exactly three aligned application values: a frozen 1280 × 720
+uint8 BGR Clean Plate, a 1280 × 720 uint8 BGR live frame, and a 1280 × 720 Boolean
+Target mask. It does not resize, mirror, register, learn, or generate pixels. The
+configured expansion becomes an exact Clean Plate replacement core; feathering blends
+only its narrow outer edge. Reset permanently discards that compositor instance's
+plate.
+
+A reproducible synthetic fixture uses an opaque cube-like Target to exercise a
+stationary mask plus translation, rotation, and scale. Creating it is an explicit
+development action:
+
+```bash
+.venv/bin/python scripts/create_compositor_fixture.py \
+  --output /tmp/magicians-eraser-compositor-fixture
+```
+
+The resulting read-only input has this shape:
+
+```text
+compositor-fixture/
+├── compositing.json
+├── clean_plate.png
+├── frames/
+│   ├── 000000.png
+│   └── ...
+└── masks/
+    ├── 000000.png
+    └── ...
+```
+
+Run the 720p compositor proof with numerical output only:
+
+```bash
+.venv/bin/python scripts/benchmark_compositor.py \
+  --fixture /tmp/magicians-eraser-compositor-fixture \
+  --report /tmp/magicians-eraser-compositor-report.json \
+  --session-id m2-synthetic-cube
+```
+
+The report refuses overwrite and records p50/p95/max composition latency, effective
+FPS, peak process memory, total and steady-state memory growth, resolution,
+fixture/session identities, observed motion geometry, and exact expansion/feather
+settings. The default proof soaks for at least 30 seconds. It qualifies only when the
+fixture geometrically demonstrates stationary, translation, rotation, and scale,
+reaches at least 30 FPS, stays within both memory-growth gates, and uses conservative
+expansion/feather values no larger than 32 pixels.
+
+Normal compositor execution writes no frames, masks, Clean Plate, or rendered output.
+To inspect the actual vanish sequence during development, opt in with a new output
+directory outside the fixture:
+
+```bash
+.venv/bin/python scripts/benchmark_compositor.py \
+  --fixture /tmp/magicians-eraser-compositor-fixture \
+  --report /tmp/magicians-eraser-compositor-visible-report.json \
+  --session-id m2-synthetic-cube-visible \
+  --development-output /tmp/magicians-eraser-compositor-rendered
+```
+
+Those PNGs should show the original background exactly through the cube's supplied
+mask at every current position. This demonstrates renderer and coordinate behavior;
+it does not claim temporal identity, physical-Target tracking, occlusion recovery,
+hand protection, or end-to-end 15 FPS.
+
 ## Verify implemented tickets
 
 The automated workflow tests use only temporary local files:
@@ -166,9 +233,11 @@ shapes. The command accepts only PyTorch MPS, verifies the pinned assets before 
 load, and never downloads at startup. SAM 2.1 Tiny is available as the ordered
 fallback through `--backend sam2.1-tiny` after explicit asset setup.
 
-The M2 camera used during development returns 1920 × 1080 despite a 1280 × 720
-request. The qualification source therefore records the actual capture dimensions,
-resizes once to canonical 1280 × 720, and mirrors once before tracking and display.
+The M2 camera boundary probe returned 1920 × 1080, while accepted qualification
+runs honored the 1280 × 720 request. The source records the actual dimensions,
+resizes once when needed, and mirrors once before tracking and display. A background
+capture worker continuously drains the camera into a capacity-one latest-frame slot;
+superseded frames are discarded and counted so latency cannot grow behind inference.
 Only the explicitly requested numerical JSON report is written by default; the
 command does not retain live frames, masks, or rendered video and refuses to
 overwrite an existing report. `--selected-mask-output` is the explicit
@@ -177,7 +246,8 @@ development-only exception for reusing a binary seed across performance trials.
 Each report includes the backend revision and checkpoint checksum, exact environment
 versions, compute backend, capture/display/inference resolutions, warm-start and
 steady-state timings, end-to-end timing, displayed FPS, peak process memory, memory
-growth, bounded temporal-state size, validation failures, Tracking Loss count, and
-session/Target identities. See
+growth, bounded temporal-state size, dropped capture/inference frames, acquisition
+retries, severe unrelated-region erasure, validation failures, Tracking Loss count,
+and session/Target identities. See
 `docs/evidence/03-live-m2-temporal-qualification.md` and the machine-readable
 `docs/evidence/03-m2-tracker-selection.json` for the blocked selection outcome.

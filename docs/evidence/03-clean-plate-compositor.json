@@ -1,0 +1,40 @@
+{
+  "fixture_id": "synthetic-cube-stationary-translation-rotation-scale",
+  "session_id": "m2-pro-clean-compositing-soak",
+  "status": "qualified",
+  "input_resolution": [
+    1280,
+    720
+  ],
+  "frame_count": 4118,
+  "duration_seconds": 30.004332917,
+  "composite_ms": {
+    "p50": 7.217542,
+    "p95": 7.69617945,
+    "maximum": 16.644791
+  },
+  "effective_fps": 137.2468440272106,
+  "peak_process_memory_bytes": 157007872,
+  "process_memory_growth_bytes": 37715968,
+  "steady_state_memory_growth_bytes": 0,
+  "motions": [
+    "stationary",
+    "translation",
+    "rotation",
+    "scale"
+  ],
+  "compositor": {
+    "mask_expansion_px": 3,
+    "edge_feather_px": 3
+  },
+  "benchmark": {
+    "session_id": "m2-pro-clean-compositing-soak",
+    "iterations": 400,
+    "minimum_duration_seconds": 30.0,
+    "minimum_fps": 30.0,
+    "maximum_memory_growth_bytes": 67108864,
+    "maximum_steady_memory_growth_bytes": 8388608
+  },
+  "blockers": [],
+  "schema_version": 1
+}

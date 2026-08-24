@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import resource
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from typing import Any, Self
@@ -83,6 +84,83 @@ class OpenCVCamera:
         self._capture = None
 
 
+class LatestFrameSlot:
+    """A blocking capacity-one handoff that replaces superseded capture work."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._latest: FramePacket | None = None
+        self._closed = False
+        self._dropped_frames = 0
+
+    @property
+    def dropped_frames(self) -> int:
+        with self._condition:
+            return self._dropped_frames
+
+    def publish(self, frame: FramePacket) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            if self._latest is not None:
+                self._dropped_frames += 1
+            self._latest = frame
+            self._condition.notify()
+
+    def receive(self) -> FramePacket | None:
+        with self._condition:
+            self._condition.wait_for(lambda: self._latest is not None or self._closed)
+            frame = self._latest
+            self._latest = None
+            return frame
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+
+class LatestFrameCamera:
+    """Continuously drains a camera into a capacity-one latest-frame slot."""
+
+    def __init__(self, source: OpenCVCamera) -> None:
+        self._source = source
+        self._slot = LatestFrameSlot()
+        self._thread = threading.Thread(
+            target=self._capture_latest,
+            name="latest-camera-frame",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def capture_resolution(self) -> tuple[int, int]:
+        return self._source.capture_resolution
+
+    @property
+    def canonical_resolution(self) -> tuple[int, int]:
+        return self._source.canonical_resolution
+
+    @property
+    def dropped_capture_frames(self) -> int:
+        return self._slot.dropped_frames
+
+    def read(self) -> FramePacket | None:
+        return self._slot.receive()
+
+    def close(self) -> None:
+        self._slot.close()
+        self._source.close()
+        self._thread.join(timeout=2.0)
+
+    def _capture_latest(self) -> None:
+        try:
+            while (frame := self._source.read()) is not None:
+                self._slot.publish(frame)
+        finally:
+            self._slot.close()
+
+
 class OpenCVQualificationDisplay:
     WINDOW_NAME = "Magician's Eraser — M2 tracker qualification"
     MASK_COLOR = np.array((0, 220, 255), dtype=np.float32)
@@ -119,7 +197,7 @@ class OpenCVQualificationDisplay:
         cv2.waitKey(1)
 
 
-class OpenCVMaskSelector:
+class OpenCVTargetSeedSelector:
     WINDOW_NAME = "Trace the Target — Enter: accept | r: retry | q: cancel"
 
     def select(self, frame: FramePacket) -> NDArray[np.bool_]:
@@ -148,7 +226,7 @@ class OpenCVMaskSelector:
                     cv2.polylines(preview, [polygon], False, (0, 220, 255), 3, cv2.LINE_AA)
                 cv2.putText(
                     preview,
-                    "Hold left mouse and trace tightly around the cube",
+                    "Hold left mouse and trace tightly around the Target",
                     (24, 38),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
@@ -164,37 +242,13 @@ class OpenCVMaskSelector:
                     points.clear()
                     drawing = False
                 if key in (10, 13) and not drawing:
-                    return binary_lasso_mask((frame.bgr.shape[0], frame.bgr.shape[1]), points)
+                    return binary_target_seed((frame.bgr.shape[0], frame.bgr.shape[1]), points)
         finally:
             cv2.destroyWindow(self.WINDOW_NAME)
             cv2.waitKey(1)
 
 
-class PrefetchedFrameSource:
-    def __init__(self, first_frame: FramePacket, source: OpenCVCamera) -> None:
-        self._first_frame: FramePacket | None = first_frame
-        self._source = source
-
-    @property
-    def capture_resolution(self) -> tuple[int, int]:
-        return self._source.capture_resolution
-
-    @property
-    def canonical_resolution(self) -> tuple[int, int]:
-        return self._source.canonical_resolution
-
-    def read(self) -> FramePacket | None:
-        if self._first_frame is not None:
-            frame = self._first_frame
-            self._first_frame = None
-            return frame
-        return self._source.read()
-
-    def close(self) -> None:
-        self._source.close()
-
-
-def binary_lasso_mask(
+def binary_target_seed(
     shape: tuple[int, int], points: Sequence[tuple[int, int]]
 ) -> NDArray[np.bool_]:
     if len(points) < 3:

@@ -41,20 +41,21 @@ state for the implemented loop, not the required five-minute process-memory soak
 
 ## Corrected live performance gate
 
-The operator supplied an in-memory Lasso seed for a Rubik's cube. After discovering
-that selection time was included in the first smoke duration, the runner was fixed
-to capture a fresh timestamped frame after selection. All numbers below come from
-the corrected reports in `03-m2-tracker-selection.json`.
+The operator supplied an in-memory mouse-traced Target seed for a Rubik's cube. Two
+measurement defects were found and removed before accepting evidence: selection time
+was initially included in the smoke duration, and the camera was initially consumed
+synchronously. The accepted runner continuously drains the camera into a capacity-one
+latest-frame slot, timestamps frames at capture, discards superseded input, and records
+the drop count. Earlier serialized-camera numbers are discarded. The two accepted
+runs are sufficient because 256 × 256 is EdgeTAM's fastest supported setting and SAM
+2.1 Tiny is the specified fallback.
 
-| Backend | Internal resolution | Displayed FPS | p95 inference | p95 end-to-end | Gate |
-|---|---:|---:|---:|---:|---|
-| EdgeTAM MPS | 1024 × 1024 | 6.0 | 129.5 ms | 155.0 ms | blocked |
-| EdgeTAM MPS | 768 × 768 | 6.9 | 121.6 ms | 147.0 ms | blocked |
-| EdgeTAM MPS | 512 × 512 | 7.4 | 105.6 ms | 131.0 ms | blocked |
-| EdgeTAM MPS | 256 × 256 | 9.2 | 86.1 ms | 110.8 ms | blocked |
-| SAM 2.1 Tiny MPS | 1024 × 1024 | 1.1 | 1060.3 ms | 1095.1 ms | blocked |
+| Backend | Internal resolution | Displayed FPS | p95 inference | p95 end-to-end | Dropped capture | Gate |
+|---|---:|---:|---:|---:|---:|---|
+| EdgeTAM MPS | 256 × 256 | 9.7 | 94.4 ms | 142.0 ms | 127 | blocked |
+| SAM 2.1 Tiny MPS | 1024 × 1024 | 1.1 | 424.7 ms | 489.2 ms | 161 | blocked |
 
-The fastest result is 9.2 FPS, 39% below the required 15 FPS. SAM 2.1 Tiny is
+The fastest result is 9.7 FPS, 35% below the required 15 FPS. SAM 2.1 Tiny is
 substantially slower. These short performance runs are sufficient to reject both
 candidates; a five-minute soak can reveal growth but cannot turn either measured
 throughput into 15 FPS.
@@ -68,10 +69,12 @@ predictor, memory attention, or incremental temporal-state component. Preserving
 required Target memory would therefore create a separate integration project, so
 Core ML is not inserted into this ticket's candidate sequence.
 
-SAM 2.1 Tiny was evaluated only after every viable EdgeTAM resolution missed the
-performance gate. Its official checkpoint is pinned by SHA-256 and its configuration
+SAM 2.1 Tiny was evaluated only after the fastest supported EdgeTAM resolution missed
+the performance gate. Its official checkpoint is pinned by SHA-256 and its configuration
 comes from immutable official SAM 2 revision
 `2b90b9f5ceec907a1c18123530e92e794ad901a4`. The live result also failed decisively.
+Both candidates execute through the pinned EdgeTAM temporal runtime revision listed
+under fixed inputs.
 
 ## Decision
 
@@ -81,3 +84,8 @@ five-minute soak were intentionally not run after this earlier gate failed. Per 
 0005, the implementation contains no fixed mask, box, polygon, or GrabCut erasure
 substitute. Resuming later tickets requires an explicit hardware, performance-gate,
 or backend decision.
+
+Acquisition retries and severe unrelated-region erasure are explicitly `null` in the
+machine-readable artifact because the run stopped at the unconditional performance
+gate. No completed inference result was superseded, so dropped inference frames are
+zero; stale capture drops are reported per trial.

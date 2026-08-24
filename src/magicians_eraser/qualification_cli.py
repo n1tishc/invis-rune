@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.metadata
 import sys
 from collections.abc import Sequence
@@ -14,15 +13,16 @@ from magicians_eraser.assets import (
     DEFAULT_MANIFEST,
     DEFAULT_MODEL_DIRECTORY,
     AssetSpec,
+    asset_sha256,
     load_backend,
     preflight_backend,
 )
 from magicians_eraser.live_io import (
+    LatestFrameCamera,
     OpenCVCamera,
-    OpenCVMaskSelector,
     OpenCVQualificationDisplay,
+    OpenCVTargetSeedSelector,
     PeakProcessMemory,
-    PrefetchedFrameSource,
 )
 from magicians_eraser.qualification import (
     LiveQualificationConfig,
@@ -105,10 +105,11 @@ def qualification_main(arguments: Sequence[str] | None = None) -> int:
         model_asset = _model_asset(backend.assets)
         model_path = DEFAULT_MODEL_DIRECTORY / model_asset.relative_path
         environment = QualificationEnvironment(
-            model_sha256=_sha256(model_path),
-            backend_revision=backend.revision,
+            model_sha256=asset_sha256(model_path),
+            backend_revision=load_backend(DEFAULT_MANIFEST, "edgetam").revision,
             python_version=".".join(str(part) for part in sys.version_info[:3]),
             dependency_versions=_dependency_versions(),
+            model_revision=(backend.revision if options.backend == "sam2.1-tiny" else None),
         )
         checkpoint_path, config_path = _backend_paths(options.backend)
         tracker = EdgeTAMLiveSegmenter.load(
@@ -122,7 +123,6 @@ def qualification_main(arguments: Sequence[str] | None = None) -> int:
         except Exception:
             tracker.close()
             raise
-        live_source: OpenCVCamera | PrefetchedFrameSource = source
         if options.select_mask:
             first_frame = source.read()
             if first_frame is None:
@@ -130,7 +130,7 @@ def qualification_main(arguments: Sequence[str] | None = None) -> int:
                 tracker.close()
                 raise RuntimeError("webcam returned no frame for Target selection")
             try:
-                initial_mask = OpenCVMaskSelector().select(first_frame)
+                initial_mask = OpenCVTargetSeedSelector().select(first_frame)
             except Exception:
                 source.close()
                 tracker.close()
@@ -140,16 +140,11 @@ def qualification_main(arguments: Sequence[str] | None = None) -> int:
                 Image.fromarray(initial_mask.astype(np.uint8) * 255, mode="L").save(
                     options.selected_mask_output
                 )
-            live_frame = source.read()
-            if live_frame is None:
-                source.close()
-                tracker.close()
-                raise RuntimeError("webcam returned no live frame after Target selection")
-            live_source = PrefetchedFrameSource(live_frame, source)
         else:
             initial_mask = (
                 np.asarray(Image.open(options.initial_mask).convert("L"), dtype=np.uint8) > 0
             )
+        live_source = LatestFrameCamera(source)
         try:
             display = OpenCVQualificationDisplay()
         except Exception:
@@ -214,14 +209,6 @@ def _backend_paths(backend: str) -> tuple[Path, Path]:
     if backend == "sam2.1-tiny":
         return SAM21_TINY_CHECKPOINT, SAM21_TINY_CONFIG
     raise ValueError(f"unsupported temporal backend: {backend}")
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as model_file:
-        for chunk in iter(lambda: model_file.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _dependency_versions() -> dict[str, str]:

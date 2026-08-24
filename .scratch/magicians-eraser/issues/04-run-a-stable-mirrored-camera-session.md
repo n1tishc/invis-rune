@@ -2,7 +2,7 @@
 
 **What to build:** Let an operator launch a local camera session, see a stable mirrored 1280 × 720 view with basic diagnostics, toggle Debug Mode, and quit cleanly while the application keeps processing latency bounded.
 
-**Blocked by:** 03 — Qualify a temporal tracker on the live M2 pipeline.
+**Blocked by:** 03 — Prove fixed-camera Clean Plate compositing at 720p.
 
 **Status:** ready-for-agent
 

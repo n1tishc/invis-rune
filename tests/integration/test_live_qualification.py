@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from magicians_eraser.live_io import OpenCVCamera, binary_lasso_mask
+from magicians_eraser.live_io import LatestFrameSlot, OpenCVCamera, binary_target_seed
 from magicians_eraser.qualification import (
     LiveQualificationConfig,
     LiveQualificationSession,
@@ -21,13 +21,32 @@ from magicians_eraser.trackers.edgetam_live import EdgeTAMLiveSegmenter
 
 
 class LiveQualificationTests(unittest.TestCase):
-    def test_lasso_trace_supplies_a_binary_target_seed_without_persisting_it(self) -> None:
-        mask = binary_lasso_mask((5, 7), ((1, 1), (5, 1), (5, 3), (1, 3)))
+    def test_mouse_trace_supplies_a_binary_target_seed_without_persisting_it(self) -> None:
+        mask = binary_target_seed((5, 7), ((1, 1), (5, 1), (5, 3), (1, 3)))
 
         self.assertEqual(mask.dtype, np.bool_)
         self.assertEqual(mask.shape, (5, 7))
         self.assertTrue(mask[2, 3])
         self.assertFalse(mask[0, 0])
+
+    def test_latest_frame_slot_discards_superseded_capture_work(self) -> None:
+        slot = LatestFrameSlot()
+        oldest = FramePacket(
+            frame_id=3,
+            captured_at_ns=1_000_000_000,
+            bgr=np.zeros((2, 2, 3), dtype=np.uint8),
+        )
+        newest = FramePacket(
+            frame_id=4,
+            captured_at_ns=1_010_000_000,
+            bgr=np.ones((2, 2, 3), dtype=np.uint8),
+        )
+
+        slot.publish(oldest)
+        slot.publish(newest)
+
+        self.assertIs(slot.receive(), newest)
+        self.assertEqual(slot.dropped_frames, 1)
 
     def test_camera_normalizes_actual_capture_to_one_mirrored_720p_coordinate_space(self) -> None:
         raw = np.zeros((4, 8, 3), dtype=np.uint8)
@@ -143,6 +162,10 @@ class LiveQualificationTests(unittest.TestCase):
         self.assertEqual(report.process_memory_growth_bytes, 11_000_000)
         self.assertEqual(report.validation_failures, ())
         self.assertEqual(report.tracking_loss_count, 0)
+        self.assertEqual(report.dropped_capture_frames, 0)
+        self.assertEqual(report.dropped_inference_frames, 0)
+        self.assertIsNone(report.acquisition_retries)
+        self.assertIsNone(report.severe_unrelated_region_erasure)
         self.assertEqual(report.peak_temporal_memory_frames, 8)
         self.assertEqual(report.environment, environment)
         self.assertTrue(source.closed)

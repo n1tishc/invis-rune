@@ -13,10 +13,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_IMPORTS = {
     "edgetam": "sam2",
     "mediapipe": "mediapipe",
+    "numpy": "numpy",
+    "opencv-contrib-python": "cv2",
+    "pillow": "PIL",
     "timm": "timm",
     "torch": "torch",
     "torchvision": "torchvision",
 }
+COMPOSITOR_RUNTIME_DISTRIBUTIONS = ("numpy", "opencv-contrib-python", "pillow")
 
 
 class RuntimeReadinessError(Exception):
@@ -24,13 +28,7 @@ class RuntimeReadinessError(Exception):
 
 
 def verify_runtime() -> str:
-    expected_python = (PROJECT_ROOT / ".python-version").read_text(encoding="utf-8").strip()
-    actual_python = ".".join(str(part) for part in sys.version_info[:3])
-    if actual_python != expected_python:
-        raise RuntimeReadinessError(
-            f"Python {actual_python} is active; recreate .venv with Python {expected_python}"
-        )
-
+    actual_python = _verify_python_version()
     _configure_writable_native_caches()
     project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dependencies: list[str] = project["project"]["dependencies"]
@@ -52,6 +50,45 @@ def verify_runtime() -> str:
             _verify_import(distribution_name, import_name)
 
     return f"CPython {actual_python}; {checked_distributions} exact package pins"
+
+
+def verify_compositor_runtime() -> str:
+    """Verify only packages required by supplied-mask Clean Plate compositing."""
+
+    actual_python = _verify_python_version()
+    _configure_writable_native_caches()
+    project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dependencies: list[str] = project["project"]["dependencies"]
+    exact_versions = {
+        name.lower(): version
+        for requirement in dependencies
+        if "==" in requirement
+        for name, version in (requirement.split("==", maxsplit=1),)
+    }
+    for distribution_name in COMPOSITOR_RUNTIME_DISTRIBUTIONS:
+        try:
+            expected_version = exact_versions[distribution_name]
+        except KeyError as error:
+            raise RuntimeReadinessError(
+                f"compositor dependency is not exactly pinned: {distribution_name}"
+            ) from error
+        _verify_distribution_version(distribution_name, expected_version)
+        _verify_import(distribution_name, RUNTIME_IMPORTS[distribution_name])
+
+    return (
+        f"CPython {actual_python}; {len(COMPOSITOR_RUNTIME_DISTRIBUTIONS)} compositor package pins"
+    )
+
+
+def _verify_python_version() -> str:
+    expected_python = (PROJECT_ROOT / ".python-version").read_text(encoding="utf-8").strip()
+    actual_python = ".".join(str(part) for part in sys.version_info[:3])
+    if actual_python != expected_python:
+        raise RuntimeReadinessError(
+            f"Python {actual_python} is active; recreate .venv with Python {expected_python}"
+        )
+
+    return actual_python
 
 
 def _configure_writable_native_caches() -> None:

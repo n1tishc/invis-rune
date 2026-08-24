@@ -202,10 +202,10 @@ def _asset_path(model_directory: Path, asset: AssetSpec) -> Path:
 
 
 def _matches_manifest(path: Path, asset: AssetSpec) -> bool:
-    return path.stat().st_size == asset.size_bytes and _sha256(path) == asset.sha256
+    return path.stat().st_size == asset.size_bytes and asset_sha256(path) == asset.sha256
 
 
-def _sha256(path: Path) -> str:
+def asset_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as asset_file:
         for chunk in iter(lambda: asset_file.read(DOWNLOAD_CHUNK_BYTES), b""):
