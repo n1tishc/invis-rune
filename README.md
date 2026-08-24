@@ -2,7 +2,9 @@
 
 Magician's Eraser is a local, fixed-camera illusion that makes one moving physical
 Target disappear from the displayed scene. Tickets 01 and 02 provide the explicit
-EdgeTAM setup and a recorded-frame adapter that propagates one supplied Target mask.
+EdgeTAM setup and recorded propagation. Ticket 03 adds an evidence-gated live M2
+qualification command. Its measured outcome is blocked: neither supported temporal
+backend reaches the required 15 displayed FPS on the tested M2.
 
 ## Prepare the pinned environment
 
@@ -124,4 +126,58 @@ The automated workflow tests use only temporary local files:
 conversion, supplied-mask initialization, full-frame coordinate alignment, a 250 ms
 full-occlusion/recovery sequence, Reset identity isolation, explicit overlay output,
 and clean shutdown through the application-owned boundary. Live M2 performance and
-physical-webcam qualification belong to Ticket 03.
+physical-webcam qualification use the workflow below.
+
+## Qualify EdgeTAM on the live M2 pipeline
+
+Supply a binary 1280 × 720 PNG aligned to the mirrored camera view, or use
+`--select-mask` to trace an in-memory seed on the frozen first frame. White pixels
+must designate only the stationary Target. The mask is an initial temporal seed,
+never a static erasure fallback. Keep the Target stationary until the overlay
+appears.
+
+Run the planned 1024-pixel EdgeTAM setting first:
+
+```bash
+.venv/bin/python scripts/benchmark_trackers.py \
+  --backend edgetam \
+  --camera 0 \
+  --select-mask \
+  --output /path/to/book-1024-qualification.json \
+  --session-id m2-book-1024 \
+  --target-id target-book \
+  --inference-resolution 1024 \
+  --motion translation \
+  --motion rotation \
+  --motion scale \
+  --motion occlusion \
+  --identity-preserved
+```
+
+During the five-minute window, exercise translation, rotation, apparent scale
+change, and one complete occlusion no longer than 0.5 seconds. Press `q` to stop;
+ending early produces a blocked report. Repeat with a second representative opaque
+Target. The operator must omit `--identity-preserved` if the overlay switches to a
+different physical instance.
+
+Only after a 1024 report misses a gate, repeat in order with
+`--inference-resolution 768`, `512`, and `256`. These are the tested EdgeTAM model
+shapes. The command accepts only PyTorch MPS, verifies the pinned assets before model
+load, and never downloads at startup. SAM 2.1 Tiny is available as the ordered
+fallback through `--backend sam2.1-tiny` after explicit asset setup.
+
+The M2 camera used during development returns 1920 × 1080 despite a 1280 × 720
+request. The qualification source therefore records the actual capture dimensions,
+resizes once to canonical 1280 × 720, and mirrors once before tracking and display.
+Only the explicitly requested numerical JSON report is written by default; the
+command does not retain live frames, masks, or rendered video and refuses to
+overwrite an existing report. `--selected-mask-output` is the explicit
+development-only exception for reusing a binary seed across performance trials.
+
+Each report includes the backend revision and checkpoint checksum, exact environment
+versions, compute backend, capture/display/inference resolutions, warm-start and
+steady-state timings, end-to-end timing, displayed FPS, peak process memory, memory
+growth, bounded temporal-state size, validation failures, Tracking Loss count, and
+session/Target identities. See
+`docs/evidence/03-live-m2-temporal-qualification.md` and the machine-readable
+`docs/evidence/03-m2-tracker-selection.json` for the blocked selection outcome.

@@ -19,6 +19,18 @@
           "sha256": "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
         }
       ]
+    },
+    "sam2.1-tiny": {
+      "revision": "2b90b9f5ceec907a1c18123530e92e794ad901a4",
+      "assets": [
+        {
+          "name": "SAM 2.1 Tiny checkpoint",
+          "path": "sam2.1/sam2.1_hiera_tiny.pt",
+          "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt",
+          "size_bytes": 156008466,
+          "sha256": "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69"
+        }
+      ]
     }
   }
 }
