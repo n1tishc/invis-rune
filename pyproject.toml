@@ -15,6 +15,7 @@ dependencies = [
   "mediapipe==1.0.0",
   "numpy==2.2.6",
   "pillow==11.2.1",
+  "timm==1.0.15",
   "torch==2.7.1",
   "torchvision==0.22.1",
   "tqdm==4.67.1",
@@ -23,12 +24,14 @@ dependencies = [
 [dependency-groups]
 dev = [
   "mypy==1.17.1",
+  "pytest==9.1.1",
   "ruff==0.12.9",
 ]
 
 [project.scripts]
 setup-models = "magicians_eraser.assets:setup_main"
 model-preflight = "magicians_eraser.assets:preflight_main"
+replay-tracker = "magicians_eraser.replay_cli:replay_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

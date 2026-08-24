@@ -1,8 +1,8 @@
 # Magician's Eraser
 
 Magician's Eraser is a local, fixed-camera illusion that makes one moving physical
-Target disappear from the displayed scene. This repository currently contains the
-explicit EdgeTAM environment and asset preparation delivered by Ticket 01.
+Target disappear from the displayed scene. Tickets 01 and 02 provide the explicit
+EdgeTAM setup and a recorded-frame adapter that propagates one supplied Target mask.
 
 ## Prepare the pinned environment
 
@@ -53,12 +53,75 @@ and prints the corrective setup command.
 All inference and asset storage are local. The project has no upload, cloud
 inference, telemetry, or automatic model-download path.
 
-## Verify Ticket 01
+## Replay a supplied Target mask
+
+A replay fixture is a read-only directory containing numeric JPEG frames, a binary
+initial mask at the first frame's full resolution, and `recording.json`:
+
+```text
+book-motion/
+├── recording.json
+├── initial_mask.png
+└── frames/
+    ├── 000000.jpg
+    ├── 000001.jpg
+    └── 000002.jpg
+```
+
+```json
+{
+  "schema_version": 1,
+  "fixture_id": "book-translation-rotation-scale",
+  "target_id": "target-book",
+  "initial_mask": "initial_mask.png",
+  "frames": [
+    {"file": "frames/000000.jpg", "frame_id": 100, "captured_at_ns": 1000000000},
+    {"file": "frames/000001.jpg", "frame_id": 101, "captured_at_ns": 1033333333},
+    {"file": "frames/000002.jpg", "frame_id": 102, "captured_at_ns": 1066666666}
+  ]
+}
+```
+
+Frame identities and monotonic capture timestamps must increase. Frames must share
+one canonical size, and `initial_mask.png` must be non-empty and match that size.
+This bypasses the future Lasso interaction only at initialization; EdgeTAM then owns
+temporal propagation.
+
+Run the visible overlay replay into a new directory outside the source fixture:
+
+```bash
+.venv/bin/python scripts/replay_tracker.py \
+  --recording /path/to/book-motion \
+  --output /path/to/book-motion-overlay \
+  --backend edgetam
+```
+
+The command verifies the pinned runtime and local checksummed assets before loading
+the model. It performs no download, never modifies the recording, and writes only
+because `--output` was explicitly supplied. The output contains one PNG overlay per
+frame plus `results.json`, whose application-owned results carry Target identity,
+source frame identity, capture timestamp, backend quality when available, inference
+duration, and mask pixel count. Reset clears temporal state, and shutdown releases
+the predictor and its device cache.
+
+The adapter maps every model result back to the full canonical frame with nearest-
+neighbor mask resizing. Its proposal, initialization, tracking, Reset, and cleanup
+surface exposes NumPy application values only; EdgeTAM predictors, tensors, and
+inference state stay inside the backend adapter.
+
+## Verify implemented tickets
 
 The automated workflow tests use only temporary local files:
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m pytest -q
 .venv/bin/mypy src scripts tests
 .venv/bin/ruff check .
+.venv/bin/ruff format --check .
 ```
+
+`tests.integration.test_tracker_replay` covers read-only fixture loading, proposal
+conversion, supplied-mask initialization, full-frame coordinate alignment, a 250 ms
+full-occlusion/recovery sequence, Reset identity isolation, explicit overlay output,
+and clean shutdown through the application-owned boundary. Live M2 performance and
+physical-webcam qualification belong to Ticket 03.

@@ -1,0 +1,1 @@
+"""Temporal-segmentation backend adapters."""

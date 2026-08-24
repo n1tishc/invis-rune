@@ -13,6 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_IMPORTS = {
     "edgetam": "sam2",
     "mediapipe": "mediapipe",
+    "timm": "timm",
     "torch": "torch",
     "torchvision": "torchvision",
 }
