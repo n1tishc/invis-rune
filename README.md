@@ -198,10 +198,14 @@ physical-webcam qualification use the workflow below.
 ## Qualify EdgeTAM on the live M2 pipeline
 
 Supply a binary 1280 × 720 PNG aligned to the mirrored camera view, or use
-`--select-mask` to trace an in-memory seed on the frozen first frame. White pixels
-must designate only the stationary Target. The mask is an initial temporal seed,
-never a static erasure fallback. Keep the Target stationary until the overlay
-appears.
+`--select-mask` to create a fresh seed from the current camera setup. Selection first
+shows a live native-size preview while camera exposure settles. When it reports
+“Exposure ready,” press `c` to freeze the desired frame, hold the left mouse button
+to trace tightly around the stationary Target, release, and press Enter. White mask
+pixels must designate only that Target. The exact frozen frame initializes the
+tracker with the traced mask, preventing a frame/mask race. The mask is an initial
+temporal seed, never a static erasure fallback. Keep the Target stationary until the
+overlay appears.
 
 Run the planned 1024-pixel EdgeTAM setting first:
 

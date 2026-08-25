@@ -8,7 +8,13 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from magicians_eraser.live_io import LatestFrameSlot, OpenCVCamera, binary_target_seed
+from magicians_eraser.live_io import (
+    LatestFrameSlot,
+    OpenCVCamera,
+    PreviewDecision,
+    TargetSeedSelectionSession,
+    binary_target_seed,
+)
 from magicians_eraser.qualification import (
     LiveQualificationConfig,
     LiveQualificationSession,
@@ -21,6 +27,37 @@ from magicians_eraser.trackers.edgetam_live import EdgeTAMLiveSegmenter
 
 
 class LiveQualificationTests(unittest.TestCase):
+    def test_target_selection_freezes_a_settled_live_frame_and_its_aligned_mask(self) -> None:
+        frames = tuple(
+            FramePacket(
+                frame_id=index,
+                captured_at_ns=1_000_000_000 + index * 33_333_333,
+                bgr=np.full((4, 6, 3), brightness, dtype=np.uint8),
+            )
+            for index, brightness in enumerate((5, 20, 90))
+        )
+        source = _ScriptedCamera(frames)
+        interface = _ScriptedTargetSeedInterface(
+            decisions=(
+                PreviewDecision.FREEZE,
+                PreviewDecision.FREEZE,
+                PreviewDecision.FREEZE,
+            )
+        )
+
+        selection = TargetSeedSelectionSession(
+            source,
+            interface,
+            minimum_preview_frames=3,
+        ).select()
+
+        self.assertEqual(interface.previewed_frame_ids, [0, 1, 2])
+        self.assertEqual(selection.frame.frame_id, 2)
+        self.assertTrue(np.all(selection.frame.bgr == 90))
+        self.assertEqual(selection.mask.shape, (4, 6))
+        self.assertTrue(selection.mask[1:3, 2:4].all())
+        self.assertFalse(selection.mask.flags.writeable)
+
     def test_mouse_trace_supplies_a_binary_target_seed_without_persisting_it(self) -> None:
         mask = binary_target_seed((5, 7), ((1, 1), (5, 1), (5, 3), (1, 3)))
 
@@ -114,7 +151,7 @@ class LiveQualificationTests(unittest.TestCase):
             for index in range(4)
         )
         masks = tuple(_target_mask(column) for column in (0, 1, 2, 3))
-        source = _ScriptedCamera(frames)
+        source = _ScriptedCamera(frames[1:])
         tracker = _ScriptedLiveTracker(masks, inference_ms=(80.0, 40.0, 50.0, 60.0))
         display = _CollectingDisplay(
             displayed_at_ns=(1_090_000_000, 1_180_000_000, 1_290_000_000, 1_390_000_000)
@@ -149,7 +186,7 @@ class LiveQualificationTests(unittest.TestCase):
             display=display,
             memory=memory,
             environment=environment,
-        ).run(configuration, masks[0])
+        ).run(configuration, masks[0], initial_frame=frames[0])
 
         self.assertEqual(report.status, "qualified")
         self.assertEqual(report.frame_count, 4)
@@ -277,6 +314,24 @@ class _ScriptedCamera:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _ScriptedTargetSeedInterface:
+    def __init__(self, *, decisions: tuple[PreviewDecision, ...]) -> None:
+        self._decisions = iter(decisions)
+        self.previewed_frame_ids: list[int] = []
+
+    def preview(self, frame: FramePacket, *, can_freeze: bool) -> PreviewDecision:
+        self.previewed_frame_ids.append(frame.frame_id)
+        return next(self._decisions)
+
+    def trace(self, frame: FramePacket) -> NDArray[np.bool_]:
+        mask = np.zeros(frame.bgr.shape[:2], dtype=np.bool_)
+        mask[1:3, 2:4] = True
+        return mask
+
+    def close(self) -> None:
+        pass
 
 
 class _ScriptedLiveTracker:

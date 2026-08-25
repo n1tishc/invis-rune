@@ -5,17 +5,83 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
-from typing import Any, Self
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Protocol, Self
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from magicians_eraser.temporal import FramePacket
+from magicians_eraser.temporal import FramePacket, owned_binary_mask
 
 
 class CameraError(RuntimeError):
     """The requested live camera cannot satisfy the qualification contract."""
+
+
+class PreviewDecision(Enum):
+    CONTINUE = "continue"
+    FREEZE = "freeze"
+    CANCEL = "cancel"
+
+
+@dataclass(frozen=True)
+class TargetSeedSelection:
+    frame: FramePacket
+    mask: NDArray[np.bool_]
+
+
+class SelectionFrameSource(Protocol):
+    def read(self) -> FramePacket | None: ...
+
+
+class TargetSeedInterface(Protocol):
+    def preview(self, frame: FramePacket, *, can_freeze: bool) -> PreviewDecision: ...
+
+    def trace(self, frame: FramePacket) -> NDArray[np.bool_]: ...
+
+    def close(self) -> None: ...
+
+
+class TargetSeedSelectionSession:
+    """Warm the live camera, then bind one traced mask to the exact frozen frame."""
+
+    def __init__(
+        self,
+        source: SelectionFrameSource,
+        interface: TargetSeedInterface,
+        *,
+        minimum_preview_frames: int = 30,
+    ) -> None:
+        if minimum_preview_frames < 1:
+            raise ValueError("minimum preview frames must be positive")
+        self._source = source
+        self._interface = interface
+        self._minimum_preview_frames = minimum_preview_frames
+
+    def select(self) -> TargetSeedSelection:
+        preview_count = 0
+        try:
+            while (frame := self._source.read()) is not None:
+                preview_count += 1
+                can_freeze = preview_count >= self._minimum_preview_frames
+                decision = self._interface.preview(frame, can_freeze=can_freeze)
+                if decision is PreviewDecision.CANCEL:
+                    raise CameraError("Target selection cancelled")
+                if decision is not PreviewDecision.FREEZE or not can_freeze:
+                    continue
+
+                mask = owned_binary_mask(
+                    self._interface.trace(frame),
+                    (frame.bgr.shape[0], frame.bgr.shape[1]),
+                )
+                if not mask.any():
+                    raise CameraError("Target trace has no foreground pixels")
+                return TargetSeedSelection(frame, mask)
+        finally:
+            self._interface.close()
+        raise CameraError("webcam ended before Target selection")
 
 
 class OpenCVCamera:
@@ -198,9 +264,38 @@ class OpenCVQualificationDisplay:
 
 
 class OpenCVTargetSeedSelector:
-    WINDOW_NAME = "Trace the Target — Enter: accept | r: retry | q: cancel"
+    WINDOW_NAME = "Target selection | c: freeze | Enter: accept | r: retry | q: cancel"
 
-    def select(self, frame: FramePacket) -> NDArray[np.bool_]:
+    def __init__(self) -> None:
+        self._window_open = False
+
+    def preview(self, frame: FramePacket, *, can_freeze: bool) -> PreviewDecision:
+        self._open_window()
+        preview = frame.bgr.copy()
+        instruction = (
+            "Exposure ready - press c to freeze"
+            if can_freeze
+            else "Warming camera exposure - please wait"
+        )
+        cv2.putText(
+            preview,
+            instruction,
+            (24, 38),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.imshow(self.WINDOW_NAME, preview)
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), 27):
+            return PreviewDecision.CANCEL
+        if key in (ord("c"), 10, 13, 32):
+            return PreviewDecision.FREEZE
+        return PreviewDecision.CONTINUE
+
+    def trace(self, frame: FramePacket) -> NDArray[np.bool_]:
         points: list[tuple[int, int]] = []
         drawing = False
 
@@ -216,36 +311,43 @@ class OpenCVTargetSeedSelector:
                 points.append((x, y))
                 drawing = False
 
-        cv2.namedWindow(self.WINDOW_NAME, cv2.WINDOW_NORMAL)
+        self._open_window()
         cv2.setMouseCallback(self.WINDOW_NAME, on_mouse)
-        try:
-            while True:
-                preview = frame.bgr.copy()
-                if len(points) > 1:
-                    polygon = np.asarray(points, dtype=np.int32)
-                    cv2.polylines(preview, [polygon], False, (0, 220, 255), 3, cv2.LINE_AA)
-                cv2.putText(
-                    preview,
-                    "Hold left mouse and trace tightly around the Target",
-                    (24, 38),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (255, 255, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
-                cv2.imshow(self.WINDOW_NAME, preview)
-                key = cv2.waitKey(10) & 0xFF
-                if key in (ord("q"), 27):
-                    raise CameraError("Target selection cancelled")
-                if key == ord("r"):
-                    points.clear()
-                    drawing = False
-                if key in (10, 13) and not drawing:
-                    return binary_target_seed((frame.bgr.shape[0], frame.bgr.shape[1]), points)
-        finally:
+        while True:
+            preview = frame.bgr.copy()
+            if len(points) > 1:
+                polygon = np.asarray(points, dtype=np.int32)
+                cv2.polylines(preview, [polygon], False, (0, 220, 255), 3, cv2.LINE_AA)
+            cv2.putText(
+                preview,
+                "Hold left mouse and trace Target | Enter: accept | r: retry",
+                (24, 38),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.imshow(self.WINDOW_NAME, preview)
+            key = cv2.waitKey(10) & 0xFF
+            if key in (ord("q"), 27):
+                raise CameraError("Target selection cancelled")
+            if key == ord("r"):
+                points.clear()
+                drawing = False
+            if key in (10, 13) and not drawing:
+                return binary_target_seed((frame.bgr.shape[0], frame.bgr.shape[1]), points)
+
+    def close(self) -> None:
+        if self._window_open:
             cv2.destroyWindow(self.WINDOW_NAME)
             cv2.waitKey(1)
+            self._window_open = False
+
+    def _open_window(self) -> None:
+        if not self._window_open:
+            cv2.namedWindow(self.WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+            self._window_open = True
 
 
 def binary_target_seed(
