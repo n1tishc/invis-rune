@@ -23,6 +23,7 @@ from magicians_eraser.live_io import (
     OpenCVQualificationDisplay,
     OpenCVTargetSeedSelector,
     PeakProcessMemory,
+    TargetSeedSelectionSession,
 )
 from magicians_eraser.qualification import (
     LiveQualificationConfig,
@@ -123,18 +124,19 @@ def qualification_main(arguments: Sequence[str] | None = None) -> int:
         except Exception:
             tracker.close()
             raise
+        selected_frame = None
         if options.select_mask:
-            first_frame = source.read()
-            if first_frame is None:
-                source.close()
-                tracker.close()
-                raise RuntimeError("webcam returned no frame for Target selection")
             try:
-                initial_mask = OpenCVTargetSeedSelector().select(first_frame)
+                selection = TargetSeedSelectionSession(
+                    source,
+                    OpenCVTargetSeedSelector(),
+                ).select()
             except Exception:
                 source.close()
                 tracker.close()
                 raise
+            selected_frame = selection.frame
+            initial_mask = selection.mask
             if options.selected_mask_output is not None:
                 options.selected_mask_output.parent.mkdir(parents=True, exist_ok=True)
                 Image.fromarray(initial_mask.astype(np.uint8) * 255, mode="L").save(
@@ -177,6 +179,7 @@ def qualification_main(arguments: Sequence[str] | None = None) -> int:
                 identity_preserved=options.identity_preserved,
             ),
             initial_mask,
+            initial_frame=selected_frame,
         )
         write_qualification_report(report, options.output)
     except (OSError, RuntimeError, ValueError) as error:

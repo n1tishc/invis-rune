@@ -151,6 +151,8 @@ class LiveQualificationSession:
         self,
         configuration: LiveQualificationConfig,
         initial_mask: NDArray[np.bool_],
+        *,
+        initial_frame: FramePacket | None = None,
     ) -> QualificationReport:
         results: list[MaskResult] = []
         displayed_at_ns: list[int] = []
@@ -162,7 +164,7 @@ class LiveQualificationSession:
         tracking_loss_count = 0
 
         try:
-            first_frame = self._source.read()
+            first_frame = initial_frame if initial_frame is not None else self._source.read()
             if first_frame is None:
                 raise RuntimeError("webcam returned no frames")
             supplied_mask = owned_binary_mask(
