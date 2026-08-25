@@ -9,6 +9,7 @@ blocked engineering evidence: neither supported temporal backend reached the req
 foundation used by the remaining interaction slices. Ticket 05 adds explicit,
 motion-validated Clean Plate calibration before Target interaction can begin. Ticket
 06 adds explicit Reset and reliable recalibration after the Calibrated Scene changes.
+Ticket 07 adds asynchronous, palm-relative observation of up to two performer hands.
 
 ## Prepare the pinned environment
 
@@ -82,6 +83,15 @@ accepted Clean Plate is a frozen per-pixel median of the burst; subsequent live
 frames never update it silently. If the camera, lighting, or scene changes, press `r`
 to discard the obsolete plate and return to calibration. Target interaction remains
 blocked until you explicitly press `c` and a new burst is accepted.
+
+The camera session loads the checksummed local MediaPipe Hand Landmarker task and
+observes up to two hands in live-stream mode. Presentation Mode does not show hand
+skeletons or raw gesture diagnostics. Debug Mode adds normalized landmarks, stable
+session hand identities, handedness, palm-relative pinch ratios and stable pinch
+states, open-palm classification, source frame identity, and callback timing. These
+states are observations only; Ticket 07 does not yet draw a Lasso or trigger Reveal.
+Use `--hand-model /path/to/hand_landmarker.task` only to select another local copy of
+the same pinned, checksummed task asset.
 
 Capture and background processing use independent capacity-one latest-value
 handoffs. If downstream work falls behind, stale frames are replaced and counted

@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stderr
 from io import StringIO
+from pathlib import Path
 
 import numpy as np
 
@@ -27,9 +28,14 @@ from magicians_eraser.temporal import FramePacket
 
 class CameraSessionTests(unittest.TestCase):
     def test_operational_cli_builds_the_central_typed_configuration(self) -> None:
-        configuration = parse_camera_session_config(("--camera", "3"))
+        configuration = parse_camera_session_config(
+            ("--camera", "3", "--hand-model", "/tmp/hand.task")
+        )
 
-        self.assertEqual(configuration, CameraSessionConfig(camera_id=3))
+        self.assertEqual(
+            configuration,
+            CameraSessionConfig(camera_id=3, hand_model_path=Path("/tmp/hand.task")),
+        )
 
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_camera_session_config(("--width", "640"))

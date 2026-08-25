@@ -4,6 +4,7 @@ import argparse
 import sys
 import threading
 from collections.abc import Sequence
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -21,6 +22,11 @@ from magicians_eraser.camera_session import (
     IdentityFrameProcessor,
     ProcessedFrame,
 )
+from magicians_eraser.hand_observation import (
+    HandObservation,
+    MediaPipeHandObserver,
+    ObservedHand,
+)
 from magicians_eraser.live_io import CameraError, LatestFrameCamera, OpenCVCamera
 from magicians_eraser.runtime import verify_runtime
 
@@ -30,11 +36,18 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
     parser.add_argument("--camera", type=int, default=0, help="local webcam identifier")
     parser.add_argument("--width", type=int, choices=(1280,), default=1280)
     parser.add_argument("--height", type=int, choices=(720,), default=720)
+    parser.add_argument(
+        "--hand-model",
+        type=Path,
+        default=CameraSessionConfig().hand_model_path,
+        help="local MediaPipe Hand Landmarker task",
+    )
     options = parser.parse_args(arguments)
     return CameraSessionConfig(
         camera_id=options.camera,
         width=options.width,
         height=options.height,
+        hand_model_path=options.hand_model,
     )
 
 
@@ -55,7 +68,7 @@ class OpenCVCameraSessionDisplay:
         debug: bool,
     ) -> None:
         self._require_owner_thread()
-        displayed = render_camera_frame(frame, diagnostics)
+        displayed = render_camera_frame(frame, diagnostics, debug=debug)
         if debug:
             lines = [
                 f"camera={diagnostics.configuration.camera_id} "
@@ -95,6 +108,14 @@ class OpenCVCameraSessionDisplay:
                         rejection_reason_label(reason)
                         for reason in diagnostics.calibration.rejection_reasons
                     )
+                )
+            if diagnostics.hand_observation is None:
+                lines.append("hands=waiting")
+            else:
+                lines.append(
+                    f"hands frame={diagnostics.hand_observation.source_frame_id} "
+                    f"count={len(diagnostics.hand_observation.hands)} "
+                    f"callback={diagnostics.hand_observation.callback_ms:.1f} ms"
                 )
             for index, line in enumerate(lines):
                 cv2.putText(
@@ -147,11 +168,19 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
     try:
         configuration = parse_camera_session_config(arguments)
         verify_runtime()
-        camera = OpenCVCamera.open(
-            configuration.camera_id,
-            width=configuration.width,
-            height=configuration.height,
+        hand_observer = MediaPipeHandObserver.open(
+            configuration.hand_model_path,
+            configuration.hand_observation,
         )
+        try:
+            camera = OpenCVCamera.open(
+                configuration.camera_id,
+                width=configuration.width,
+                height=configuration.height,
+            )
+        except Exception:
+            hand_observer.close()
+            raise
         source = LatestFrameCamera(camera)
         try:
             initial_frame = source.read(timeout_seconds=2.0)
@@ -160,6 +189,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             display = OpenCVCameraSessionDisplay()
         except Exception:
             source.close()
+            hand_observer.close()
             raise
         print(
             f"Camera {configuration.camera_id}: requested "
@@ -172,6 +202,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             source=source,
             processor=IdentityFrameProcessor(),
             display=display,
+            hand_observer=hand_observer,
         ).run(initial_frame=initial_frame)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Camera session failed: {error}", file=sys.stderr)
@@ -203,10 +234,77 @@ def _resolution(resolution: tuple[int, int]) -> str:
 def render_camera_frame(
     frame: ProcessedFrame,
     diagnostics: DisplayDiagnostics,
+    *,
+    debug: bool = False,
 ) -> NDArray[np.uint8]:
     if calibration_confirmation_visible(diagnostics) and diagnostics.clean_plate is not None:
-        return diagnostics.clean_plate.pixels.copy()
-    return frame.frame.bgr.copy()
+        rendered = diagnostics.clean_plate.pixels.copy()
+    else:
+        rendered = frame.frame.bgr.copy()
+    if debug and diagnostics.hand_observation is not None:
+        _draw_hand_observation(rendered, diagnostics.hand_observation)
+    return rendered
+
+
+_HAND_CONNECTIONS = (
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (0, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (5, 9),
+    (9, 10),
+    (10, 11),
+    (11, 12),
+    (9, 13),
+    (13, 14),
+    (14, 15),
+    (15, 16),
+    (13, 17),
+    (17, 18),
+    (18, 19),
+    (19, 20),
+    (0, 17),
+)
+
+
+def _draw_hand_observation(image: NDArray[np.uint8], observation: HandObservation) -> None:
+    height, width = image.shape[:2]
+    for hand in observation.hands:
+        points = tuple(_pixel(landmark.x, landmark.y, width, height) for landmark in hand.landmarks)
+        for start, finish in _HAND_CONNECTIONS:
+            cv2.line(image, points[start], points[finish], (0, 220, 255), 2, cv2.LINE_AA)
+        for point in points:
+            cv2.circle(image, point, 3, (0, 255, 0), -1, cv2.LINE_AA)
+        _draw_hand_label(image, hand, points[0])
+
+
+def _draw_hand_label(image: NDArray[np.uint8], hand: ObservedHand, wrist: tuple[int, int]) -> None:
+    label = (
+        f"{hand.hand_id} {hand.handedness.value} "
+        f"pinch={hand.pinch_ratio:.2f}/{int(hand.pinching)} "
+        f"open={int(hand.open_palm)}"
+    )
+    cv2.putText(
+        image,
+        label,
+        (wrist[0] + 8, max(20, wrist[1] - 8)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (0, 220, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+
+def _pixel(x: float, y: float, width: int, height: int) -> tuple[int, int]:
+    return (
+        min(width - 1, max(0, round(x * (width - 1)))),
+        min(height - 1, max(0, round(y * (height - 1)))),
+    )
 
 
 def calibration_presentation_message(diagnostics: DisplayDiagnostics) -> str | None:

@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from statistics import median
 from typing import Protocol
 
@@ -15,6 +16,12 @@ from magicians_eraser.calibration import (
     CleanPlate,
     CleanPlateCalibration,
     SessionState,
+)
+from magicians_eraser.hand_observation import (
+    DEFAULT_HAND_MODEL_PATH,
+    HandObservation,
+    HandObservationConfig,
+    HandObserver,
 )
 from magicians_eraser.live_io import LatestValueSlot
 from magicians_eraser.temporal import FramePacket
@@ -45,6 +52,8 @@ class CameraSessionConfig:
     handoff_poll_seconds: float = 0.005
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     presentation: PresentationConfig = field(default_factory=PresentationConfig)
+    hand_observation: HandObservationConfig = field(default_factory=HandObservationConfig)
+    hand_model_path: Path = DEFAULT_HAND_MODEL_PATH
 
     def __post_init__(self) -> None:
         if self.camera_id < 0:
@@ -81,6 +90,7 @@ class DisplayDiagnostics:
     calibration: CalibrationView
     clean_plate: CleanPlate | None
     presented_at_ns: int
+    hand_observation: HandObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +107,7 @@ class CameraSessionResult:
     session_state: SessionState
     target_selection_available: bool
     clean_plate: CleanPlate | None
+    hand_observation: HandObservation | None
     events: tuple[CalibrationEvent, ...]
 
 
@@ -189,6 +200,7 @@ class _SessionMetrics:
         runtime: _RuntimeSnapshot,
         calibration: CalibrationView,
         clean_plate: CleanPlate | None,
+        hand_observation: HandObservation | None,
     ) -> DisplayDiagnostics:
         end_to_end_ms = (presented_at_ns - processed.frame.captured_at_ns) / 1_000_000
         display_interval_ms = 0.0
@@ -213,6 +225,7 @@ class _SessionMetrics:
             end_to_end_ms=end_to_end_ms,
             calibration=calibration,
             clean_plate=clean_plate,
+            hand_observation=hand_observation,
             presented_at_ns=presented_at_ns,
         )
 
@@ -222,6 +235,7 @@ class _SessionMetrics:
         displayed_frames: int,
         runtime: _RuntimeSnapshot,
         calibration: CleanPlateCalibration,
+        hand_observation: HandObservation | None,
     ) -> CameraSessionResult:
         return CameraSessionResult(
             displayed_frames=displayed_frames,
@@ -236,6 +250,7 @@ class _SessionMetrics:
             session_state=calibration.view.session_state,
             target_selection_available=calibration.view.target_selection_available,
             clean_plate=calibration.clean_plate,
+            hand_observation=hand_observation,
             events=calibration.events,
         )
 
@@ -252,6 +267,7 @@ class CameraSession:
         display: CameraDisplay,
         clock: Callable[[], int] = time.monotonic_ns,
         calibration: CleanPlateCalibration | None = None,
+        hand_observer: HandObserver | None = None,
     ) -> None:
         self._configuration = configuration
         self._source = source
@@ -259,6 +275,7 @@ class CameraSession:
         self._display = display
         self._clock = clock
         self._calibration = calibration
+        self._hand_observer = hand_observer
 
     def run(self, *, initial_frame: FramePacket | None = None) -> CameraSessionResult:
         processing_input: LatestValueSlot[FramePacket] = LatestValueSlot()
@@ -278,6 +295,8 @@ class CameraSession:
         )
         if initial_frame is not None:
             metrics.observe_capture(initial_frame)
+            if self._hand_observer is not None:
+                self._hand_observer.submit(initial_frame)
             processing_input.publish(initial_frame)
         try:
             while True:
@@ -295,8 +314,12 @@ class CameraSession:
                 if frame is not None:
                     metrics.observe_capture(frame)
                     calibration.observe(frame)
+                    if self._hand_observer is not None:
+                        self._hand_observer.submit(frame)
                     processing_input.publish(frame)
                 calibration.raise_if_failed()
+                if self._hand_observer is not None:
+                    self._hand_observer.raise_if_failed()
 
                 outcome = display_output.receive(self._configuration.handoff_poll_seconds)
                 if outcome is None:
@@ -309,6 +332,9 @@ class CameraSession:
                     runtime=self._runtime_snapshot(processing_input, display_output),
                     calibration=calibration.view,
                     clean_plate=calibration.clean_plate,
+                    hand_observation=(
+                        self._hand_observer.latest if self._hand_observer is not None else None
+                    ),
                 )
                 self._display.show(outcome, diagnostics, debug=debug)
                 displayed_frames += 1
@@ -319,12 +345,17 @@ class CameraSession:
             worker.join()
             display_output.close()
             self._processor.close()
+            if self._hand_observer is not None:
+                self._hand_observer.close()
             self._display.close()
             calibration.close()
         return metrics.result(
             displayed_frames=displayed_frames,
             runtime=self._runtime_snapshot(processing_input, display_output),
             calibration=calibration,
+            hand_observation=(
+                self._hand_observer.latest if self._hand_observer is not None else None
+            ),
         )
 
     def _runtime_snapshot(
