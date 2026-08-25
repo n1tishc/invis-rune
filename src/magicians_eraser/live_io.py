@@ -4,7 +4,7 @@ import resource
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, Self
@@ -85,12 +85,20 @@ class TargetSeedSelectionSession:
 
 
 class OpenCVCamera:
-    def __init__(self, capture: Any, *, width: int, height: int) -> None:
+    def __init__(
+        self,
+        capture: Any,
+        *,
+        width: int,
+        height: int,
+        clock: Callable[[], int] = time.monotonic_ns,
+    ) -> None:
         self._capture = capture
         self._width = width
         self._height = height
         self._frame_id = 0
         self._capture_resolution = (0, 0)
+        self._clock = clock
 
     @property
     def capture_resolution(self) -> tuple[int, int]:
@@ -119,7 +127,7 @@ class OpenCVCamera:
         available, raw = self._capture.read()
         if not available or raw is None:
             return None
-        captured_at_ns = time.monotonic_ns()
+        captured_at_ns = self._clock()
         actual_height, actual_width = raw.shape[:2]
         self._capture_resolution = actual_width, actual_height
         if actual_width * self._height != actual_height * self._width:
@@ -150,40 +158,56 @@ class OpenCVCamera:
         self._capture = None
 
 
-class LatestFrameSlot:
-    """A blocking capacity-one handoff that replaces superseded capture work."""
+class LatestValueSlot[SlotValue]:
+    """A blocking capacity-one handoff that replaces superseded work."""
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
-        self._latest: FramePacket | None = None
+        self._latest: SlotValue | None = None
         self._closed = False
-        self._dropped_frames = 0
+        self._dropped_values = 0
 
     @property
-    def dropped_frames(self) -> int:
+    def dropped_values(self) -> int:
         with self._condition:
-            return self._dropped_frames
+            return self._dropped_values
 
-    def publish(self, frame: FramePacket) -> None:
+    @property
+    def is_closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
+    def publish(self, value: SlotValue) -> None:
         with self._condition:
             if self._closed:
                 return
             if self._latest is not None:
-                self._dropped_frames += 1
-            self._latest = frame
+                self._dropped_values += 1
+            self._latest = value
             self._condition.notify()
 
-    def receive(self) -> FramePacket | None:
+    def receive(self, timeout_seconds: float | None = None) -> SlotValue | None:
         with self._condition:
-            self._condition.wait_for(lambda: self._latest is not None or self._closed)
-            frame = self._latest
+            self._condition.wait_for(
+                lambda: self._latest is not None or self._closed,
+                timeout=timeout_seconds,
+            )
+            value = self._latest
             self._latest = None
-            return frame
+            return value
 
     def close(self) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
+
+
+class LatestFrameSlot(LatestValueSlot[FramePacket]):
+    """Compatibility name for the application camera handoff."""
+
+    @property
+    def dropped_frames(self) -> int:
+        return self.dropped_values
 
 
 class LatestFrameCamera:
@@ -192,6 +216,7 @@ class LatestFrameCamera:
     def __init__(self, source: OpenCVCamera) -> None:
         self._source = source
         self._slot = LatestFrameSlot()
+        self._failure: BaseException | None = None
         self._thread = threading.Thread(
             target=self._capture_latest,
             name="latest-camera-frame",
@@ -211,18 +236,25 @@ class LatestFrameCamera:
     def dropped_capture_frames(self) -> int:
         return self._slot.dropped_frames
 
-    def read(self) -> FramePacket | None:
-        return self._slot.receive()
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
+        frame = self._slot.receive(timeout_seconds)
+        if frame is None and self._failure is not None:
+            raise CameraError("camera capture worker failed") from self._failure
+        if frame is None and self._slot.is_closed:
+            raise CameraError("camera capture ended unexpectedly")
+        return frame
 
     def close(self) -> None:
         self._slot.close()
         self._source.close()
-        self._thread.join(timeout=2.0)
+        self._thread.join()
 
     def _capture_latest(self) -> None:
         try:
             while (frame := self._source.read()) is not None:
                 self._slot.publish(frame)
+        except BaseException as error:
+            self._failure = error
         finally:
             self._slot.close()
 

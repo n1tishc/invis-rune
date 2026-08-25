@@ -36,6 +36,7 @@ replay-tracker = "magicians_eraser.replay_cli:replay_main"
 benchmark-trackers = "magicians_eraser.qualification_cli:qualification_main"
 benchmark-compositor = "magicians_eraser.compositor_cli:compositor_main"
 create-compositor-fixture = "magicians_eraser.compositor_fixture_cli:fixture_main"
+run-camera = "magicians_eraser.camera_session_cli:camera_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -5,7 +5,8 @@ Target disappear from the displayed scene. Tickets 01 and 02 provide the explici
 EdgeTAM setup and recorded propagation. The revised Ticket 03 proves the independent
 Clean Plate renderer at 720p while retaining the earlier live M2 tracker bakeoff as
 blocked engineering evidence: neither supported temporal backend reached the required
-15 displayed FPS on the tested M2.
+15 displayed FPS on the tested M2. Ticket 04 adds the bounded, mirrored live-camera
+foundation used by the remaining interaction slices.
 
 ## Prepare the pinned environment
 
@@ -55,6 +56,26 @@ and prints the corrective setup command.
 
 All inference and asset storage are local. The project has no upload, cloud
 inference, telemetry, or automatic model-download path.
+
+## Run the stable camera foundation
+
+Keep the camera fixed, then launch the default webcam from the pinned environment:
+
+```bash
+.venv/bin/run-camera --camera 0
+```
+
+The command requests 1280 × 720, reports the camera's actual capture dimensions, and
+normalizes the native mirrored display to 1280 × 720. Presentation Mode is the
+default and contains no technical overlay. Press `d` to toggle Debug Mode, which
+shows the effective configuration, capture and display dimensions, frame timing,
+end-to-end timing, and dropped-frame counters. Press `q` to quit cleanly.
+
+Capture and background processing use independent capacity-one latest-value
+handoffs. If downstream work falls behind, stale frames are replaced and counted
+instead of accumulating latency. The final terminal summary reports numerical
+capture, display, processing, end-to-end, and drop metrics. No webcam frame, mask, or
+rendered image is written to disk.
 
 ## Replay a supplied Target mask
 

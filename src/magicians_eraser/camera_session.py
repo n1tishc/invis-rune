@@ -1,0 +1,327 @@
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+from statistics import median
+from typing import Protocol
+
+from magicians_eraser.live_io import LatestValueSlot
+from magicians_eraser.temporal import FramePacket
+
+
+class CameraCommand(Enum):
+    CONTINUE = "continue"
+    TOGGLE_DEBUG = "toggle-debug"
+    QUIT = "quit"
+
+
+@dataclass(frozen=True)
+class CameraSessionConfig:
+    camera_id: int = 0
+    width: int = 1280
+    height: int = 720
+    handoff_poll_seconds: float = 0.005
+
+    def __post_init__(self) -> None:
+        if self.camera_id < 0:
+            raise ValueError("camera identifier must not be negative")
+        if (self.width, self.height) != (1280, 720):
+            raise ValueError("v1 camera sessions require 1280x720 canonical output")
+        if self.handoff_poll_seconds <= 0:
+            raise ValueError("handoff polling interval must be positive")
+
+
+@dataclass(frozen=True)
+class ProcessedFrame:
+    frame: FramePacket
+    processing_started_at_ns: int
+    processing_finished_at_ns: int
+
+    @property
+    def processing_ms(self) -> float:
+        return (self.processing_finished_at_ns - self.processing_started_at_ns) / 1_000_000
+
+
+@dataclass(frozen=True)
+class DisplayDiagnostics:
+    configuration: CameraSessionConfig
+    capture_resolution: tuple[int, int]
+    canonical_resolution: tuple[int, int]
+    dropped_capture_frames: int
+    dropped_processing_frames: int
+    dropped_display_frames: int
+    capture_interval_ms: float
+    display_interval_ms: float
+    processing_ms: float
+    end_to_end_ms: float
+
+
+@dataclass(frozen=True)
+class CameraSessionResult:
+    displayed_frames: int
+    dropped_capture_frames: int
+    dropped_processing_frames: int
+    dropped_display_frames: int
+    capture_interval_p50_ms: float
+    display_interval_p50_ms: float
+    processing_p50_ms: float
+    end_to_end_p50_ms: float
+    end_to_end_p95_ms: float
+
+
+class CameraFrameSource(Protocol):
+    @property
+    def capture_resolution(self) -> tuple[int, int]: ...
+
+    @property
+    def canonical_resolution(self) -> tuple[int, int]: ...
+
+    @property
+    def dropped_capture_frames(self) -> int: ...
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None: ...
+
+    def close(self) -> None: ...
+
+
+class FrameProcessor(Protocol):
+    def process(self, frame: FramePacket) -> FramePacket: ...
+
+    def request_stop(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class CameraDisplay(Protocol):
+    def show(
+        self,
+        frame: ProcessedFrame,
+        diagnostics: DisplayDiagnostics,
+        *,
+        debug: bool,
+    ) -> None: ...
+
+    def poll(self) -> CameraCommand: ...
+
+    def close(self) -> None: ...
+
+
+class IdentityFrameProcessor:
+    """Ticket-04 processing boundary; later slices replace it with the live pipeline."""
+
+    def process(self, frame: FramePacket) -> FramePacket:
+        return frame
+
+    def request_stop(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+@dataclass(frozen=True)
+class _ProcessingFailure:
+    error: BaseException
+
+
+@dataclass(frozen=True)
+class _RuntimeSnapshot:
+    configuration: CameraSessionConfig
+    capture_resolution: tuple[int, int]
+    canonical_resolution: tuple[int, int]
+    dropped_capture_frames: int
+    dropped_processing_frames: int
+    dropped_display_frames: int
+
+
+class _SessionMetrics:
+    def __init__(self) -> None:
+        self._capture_intervals_ms: list[float] = []
+        self._display_intervals_ms: list[float] = []
+        self._processing_ms: list[float] = []
+        self._end_to_end_ms: list[float] = []
+        self._previous_capture_ns: int | None = None
+        self._previous_display_ns: int | None = None
+
+    def observe_capture(self, frame: FramePacket) -> None:
+        if self._previous_capture_ns is not None:
+            self._capture_intervals_ms.append(
+                (frame.captured_at_ns - self._previous_capture_ns) / 1_000_000
+            )
+        self._previous_capture_ns = frame.captured_at_ns
+
+    def diagnostics(
+        self,
+        *,
+        processed: ProcessedFrame,
+        presented_at_ns: int,
+        runtime: _RuntimeSnapshot,
+    ) -> DisplayDiagnostics:
+        end_to_end_ms = (presented_at_ns - processed.frame.captured_at_ns) / 1_000_000
+        display_interval_ms = 0.0
+        if self._previous_display_ns is not None:
+            display_interval_ms = (presented_at_ns - self._previous_display_ns) / 1_000_000
+            self._display_intervals_ms.append(display_interval_ms)
+        self._previous_display_ns = presented_at_ns
+        self._processing_ms.append(processed.processing_ms)
+        self._end_to_end_ms.append(end_to_end_ms)
+        return DisplayDiagnostics(
+            configuration=runtime.configuration,
+            capture_resolution=runtime.capture_resolution,
+            canonical_resolution=runtime.canonical_resolution,
+            dropped_capture_frames=runtime.dropped_capture_frames,
+            dropped_processing_frames=runtime.dropped_processing_frames,
+            dropped_display_frames=runtime.dropped_display_frames,
+            capture_interval_ms=(
+                self._capture_intervals_ms[-1] if self._capture_intervals_ms else 0.0
+            ),
+            display_interval_ms=display_interval_ms,
+            processing_ms=processed.processing_ms,
+            end_to_end_ms=end_to_end_ms,
+        )
+
+    def result(
+        self,
+        *,
+        displayed_frames: int,
+        runtime: _RuntimeSnapshot,
+    ) -> CameraSessionResult:
+        return CameraSessionResult(
+            displayed_frames=displayed_frames,
+            dropped_capture_frames=runtime.dropped_capture_frames,
+            dropped_processing_frames=runtime.dropped_processing_frames,
+            dropped_display_frames=runtime.dropped_display_frames,
+            capture_interval_p50_ms=_p50(self._capture_intervals_ms),
+            display_interval_p50_ms=_p50(self._display_intervals_ms),
+            processing_p50_ms=_p50(self._processing_ms),
+            end_to_end_p50_ms=_p50(self._end_to_end_ms),
+            end_to_end_p95_ms=_percentile(self._end_to_end_ms, 0.95),
+        )
+
+
+class CameraSession:
+    """Coordinates bounded capture, background processing, and main-thread display."""
+
+    def __init__(
+        self,
+        *,
+        configuration: CameraSessionConfig,
+        source: CameraFrameSource,
+        processor: FrameProcessor,
+        display: CameraDisplay,
+        clock: Callable[[], int] = time.monotonic_ns,
+    ) -> None:
+        self._configuration = configuration
+        self._source = source
+        self._processor = processor
+        self._display = display
+        self._clock = clock
+
+    def run(self, *, initial_frame: FramePacket | None = None) -> CameraSessionResult:
+        processing_input: LatestValueSlot[FramePacket] = LatestValueSlot()
+        display_output: LatestValueSlot[ProcessedFrame | _ProcessingFailure] = LatestValueSlot()
+        worker = threading.Thread(
+            target=self._process_latest,
+            args=(processing_input, display_output),
+            name="camera-frame-processor",
+        )
+        worker.start()
+        debug = False
+        displayed_frames = 0
+        metrics = _SessionMetrics()
+        if initial_frame is not None:
+            metrics.observe_capture(initial_frame)
+            processing_input.publish(initial_frame)
+        try:
+            while True:
+                command = self._display.poll()
+                if command is CameraCommand.QUIT:
+                    break
+                if command is CameraCommand.TOGGLE_DEBUG:
+                    debug = not debug
+
+                frame = self._source.read(self._configuration.handoff_poll_seconds)
+                if frame is not None:
+                    metrics.observe_capture(frame)
+                    processing_input.publish(frame)
+
+                outcome = display_output.receive(self._configuration.handoff_poll_seconds)
+                if outcome is None:
+                    continue
+                if isinstance(outcome, _ProcessingFailure):
+                    raise RuntimeError("camera frame processor failed") from outcome.error
+                diagnostics = metrics.diagnostics(
+                    processed=outcome,
+                    presented_at_ns=self._clock(),
+                    runtime=self._runtime_snapshot(processing_input, display_output),
+                )
+                self._display.show(outcome, diagnostics, debug=debug)
+                displayed_frames += 1
+        finally:
+            processing_input.close()
+            self._source.close()
+            self._processor.request_stop()
+            worker.join()
+            display_output.close()
+            self._processor.close()
+            self._display.close()
+        return metrics.result(
+            displayed_frames=displayed_frames,
+            runtime=self._runtime_snapshot(processing_input, display_output),
+        )
+
+    def _runtime_snapshot(
+        self,
+        processing_input: LatestValueSlot[FramePacket],
+        display_output: LatestValueSlot[ProcessedFrame | _ProcessingFailure],
+    ) -> _RuntimeSnapshot:
+        return _RuntimeSnapshot(
+            configuration=self._configuration,
+            capture_resolution=self._source.capture_resolution,
+            canonical_resolution=self._source.canonical_resolution,
+            dropped_capture_frames=self._source.dropped_capture_frames,
+            dropped_processing_frames=processing_input.dropped_values,
+            dropped_display_frames=display_output.dropped_values,
+        )
+
+    def _process_latest(
+        self,
+        processing_input: LatestValueSlot[FramePacket],
+        display_output: LatestValueSlot[ProcessedFrame | _ProcessingFailure],
+    ) -> None:
+        try:
+            while (frame := processing_input.receive()) is not None:
+                started_at_ns = self._clock()
+                processed = self._processor.process(frame)
+                if (
+                    processed.frame_id != frame.frame_id
+                    or processed.captured_at_ns != frame.captured_at_ns
+                ):
+                    raise RuntimeError("processor result does not match its source frame")
+                display_output.publish(
+                    ProcessedFrame(
+                        frame=processed,
+                        processing_started_at_ns=started_at_ns,
+                        processing_finished_at_ns=self._clock(),
+                    )
+                )
+        except BaseException as error:
+            display_output.publish(_ProcessingFailure(error))
+
+
+def _p50(samples: list[float]) -> float:
+    return float(median(samples)) if samples else 0.0
+
+
+def _percentile(samples: list[float], fraction: float) -> float:
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    position = (len(ordered) - 1) * fraction
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
