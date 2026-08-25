@@ -8,13 +8,11 @@ from enum import Enum
 from statistics import median
 from typing import Protocol
 
-import numpy as np
-from numpy.typing import NDArray
-
 from magicians_eraser.calibration import (
     CalibrationConfig,
     CalibrationEvent,
     CalibrationView,
+    CleanPlate,
     CleanPlateCalibration,
     SessionState,
 )
@@ -70,6 +68,7 @@ class DisplayDiagnostics:
     processing_ms: float
     end_to_end_ms: float
     calibration: CalibrationView
+    clean_plate: CleanPlate | None
 
 
 @dataclass(frozen=True)
@@ -85,7 +84,7 @@ class CameraSessionResult:
     end_to_end_p95_ms: float
     session_state: SessionState
     target_selection_available: bool
-    clean_plate: NDArray[np.uint8] | None
+    clean_plate: CleanPlate | None
     events: tuple[CalibrationEvent, ...]
 
 
@@ -177,6 +176,7 @@ class _SessionMetrics:
         presented_at_ns: int,
         runtime: _RuntimeSnapshot,
         calibration: CalibrationView,
+        clean_plate: CleanPlate | None,
     ) -> DisplayDiagnostics:
         end_to_end_ms = (presented_at_ns - processed.frame.captured_at_ns) / 1_000_000
         display_interval_ms = 0.0
@@ -200,6 +200,7 @@ class _SessionMetrics:
             processing_ms=processed.processing_ms,
             end_to_end_ms=end_to_end_ms,
             calibration=calibration,
+            clean_plate=clean_plate,
         )
 
     def result(
@@ -258,7 +259,10 @@ class CameraSession:
         debug = False
         displayed_frames = 0
         metrics = _SessionMetrics()
-        calibration = self._calibration or CleanPlateCalibration(self._configuration.calibration)
+        calibration = self._calibration or CleanPlateCalibration(
+            self._configuration.calibration,
+            clock=self._clock,
+        )
         if initial_frame is not None:
             metrics.observe_capture(initial_frame)
             processing_input.publish(initial_frame)
@@ -289,6 +293,7 @@ class CameraSession:
                     presented_at_ns=self._clock(),
                     runtime=self._runtime_snapshot(processing_input, display_output),
                     calibration=calibration.view,
+                    clean_plate=calibration.clean_plate,
                 )
                 self._display.show(outcome, diagnostics, debug=debug)
                 displayed_frames += 1

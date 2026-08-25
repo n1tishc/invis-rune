@@ -6,7 +6,14 @@ import threading
 from collections.abc import Sequence
 
 import cv2
+import numpy as np
+from numpy.typing import NDArray
 
+from magicians_eraser.calibration import (
+    CalibrationPhase,
+    CalibrationRejectionReason,
+    CalibrationView,
+)
 from magicians_eraser.camera_session import (
     CameraCommand,
     CameraSession,
@@ -49,7 +56,7 @@ class OpenCVCameraSessionDisplay:
         debug: bool,
     ) -> None:
         self._require_owner_thread()
-        displayed = frame.frame.bgr.copy()
+        displayed = render_camera_frame(frame, diagnostics)
         if debug:
             lines = [
                 f"camera={diagnostics.configuration.camera_id} "
@@ -67,7 +74,13 @@ class OpenCVCameraSessionDisplay:
                 f"session={diagnostics.calibration.session_state.value} "
                 f"calibration={diagnostics.calibration.phase.value} "
                 f"burst={diagnostics.calibration.captured_frames}/"
-                f"{diagnostics.calibration.burst_size}",
+                f"{diagnostics.calibration.configuration.burst_size}",
+                "calibration thresholds "
+                f"motion<={diagnostics.calibration.configuration.maximum_motion_score:.2f} "
+                "sharpness>="
+                f"{diagnostics.calibration.configuration.minimum_sharpness_score:.2f} "
+                "exposure<="
+                f"{diagnostics.calibration.configuration.maximum_exposure_range:.2f}",
             ]
             measurements = diagnostics.calibration.measurements
             if measurements is not None:
@@ -77,7 +90,13 @@ class OpenCVCameraSessionDisplay:
                     f"exposure range={measurements.exposure_range:.2f}"
                 )
             if diagnostics.calibration.rejection_reasons:
-                lines.append("rejected: " + ", ".join(diagnostics.calibration.rejection_reasons))
+                lines.append(
+                    "rejected: "
+                    + ", ".join(
+                        rejection_reason_label(reason)
+                        for reason in diagnostics.calibration.rejection_reasons
+                    )
+                )
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,
@@ -89,17 +108,17 @@ class OpenCVCameraSessionDisplay:
                     2,
                     cv2.LINE_AA,
                 )
-        calibration_message = diagnostics.calibration.message
-        cv2.putText(
-            displayed,
-            calibration_message,
-            (24, displayed.shape[0] - 28),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
+        if calibration_message := calibration_presentation_message(diagnostics.calibration):
+            cv2.putText(
+                displayed,
+                calibration_message,
+                (24, displayed.shape[0] - 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
         cv2.imshow(self.WINDOW_NAME, displayed)
 
     def poll(self) -> CameraCommand:
@@ -178,3 +197,38 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
 
 def _resolution(resolution: tuple[int, int]) -> str:
     return f"{resolution[0]}x{resolution[1]}"
+
+
+def render_camera_frame(
+    frame: ProcessedFrame,
+    diagnostics: DisplayDiagnostics,
+) -> NDArray[np.uint8]:
+    if diagnostics.calibration.confirmation_visible and diagnostics.clean_plate is not None:
+        return diagnostics.clean_plate.pixels.copy()
+    return frame.frame.bgr.copy()
+
+
+def calibration_presentation_message(calibration: CalibrationView) -> str | None:
+    if calibration.phase is CalibrationPhase.WAITING:
+        return "Remove the Target, then press c to capture the Clean Plate"
+    if calibration.phase is CalibrationPhase.CAPTURING:
+        return (
+            f"Capturing Clean Plate {calibration.captured_frames}/"
+            f"{calibration.configuration.burst_size} — hold still"
+        )
+    if calibration.phase is CalibrationPhase.VALIDATING:
+        return "Validating Clean Plate — hold still"
+    if calibration.phase is CalibrationPhase.REJECTED:
+        return "Calibration rejected — Retry with a still, well-lit scene"
+    if calibration.confirmation_visible:
+        return "Calibrated"
+    return None
+
+
+def rejection_reason_label(reason: CalibrationRejectionReason) -> str:
+    labels = {
+        CalibrationRejectionReason.MOTION_OR_SCENE_INSTABILITY: "motion or scene instability",
+        CalibrationRejectionReason.IMAGE_TOO_BLURRY: "image is too blurry",
+        CalibrationRejectionReason.EXPOSURE_INSTABILITY: "exposure instability",
+    }
+    return labels[reason]

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -24,12 +26,19 @@ class CalibrationPhase(Enum):
     CALIBRATED = "calibrated"
 
 
+class CalibrationRejectionReason(Enum):
+    MOTION_OR_SCENE_INSTABILITY = "motion-or-scene-instability"
+    IMAGE_TOO_BLURRY = "image-too-blurry"
+    EXPOSURE_INSTABILITY = "exposure-instability"
+
+
 @dataclass(frozen=True)
 class CalibrationConfig:
     burst_size: int = 12
     maximum_motion_score: float = 4.0
     minimum_sharpness_score: float = 35.0
     maximum_exposure_range: float = 8.0
+    confirmation_seconds: float = 1.0
 
     def __post_init__(self) -> None:
         if self.burst_size < 3:
@@ -40,6 +49,8 @@ class CalibrationConfig:
             raise ValueError("minimum calibration sharpness score must not be negative")
         if self.maximum_exposure_range < 0:
             raise ValueError("maximum calibration exposure range must not be negative")
+        if self.confirmation_seconds <= 0:
+            raise ValueError("calibration confirmation duration must be positive")
 
 
 @dataclass(frozen=True)
@@ -49,6 +60,19 @@ class CalibrationMeasurements:
     exposure_range: float
 
 
+@dataclass(frozen=True, eq=False)
+class CleanPlate:
+    pixels: NDArray[np.uint8]
+    measurements: CalibrationMeasurements
+
+    def __post_init__(self) -> None:
+        if self.pixels.dtype != np.uint8 or self.pixels.ndim != 3 or self.pixels.shape[2] != 3:
+            raise ValueError("Clean Plate pixels must be an HxWx3 uint8 BGR image")
+        owned_pixels = self.pixels.copy()
+        owned_pixels.setflags(write=False)
+        object.__setattr__(self, "pixels", owned_pixels)
+
+
 @dataclass(frozen=True)
 class CleanPlateCaptureRequested:
     burst_size: int
@@ -56,14 +80,13 @@ class CleanPlateCaptureRequested:
 
 @dataclass(frozen=True)
 class CleanPlateCaptureRejected:
-    reasons: tuple[str, ...]
+    reasons: tuple[CalibrationRejectionReason, ...]
     measurements: CalibrationMeasurements
 
 
 @dataclass(frozen=True)
 class CleanPlateCaptured:
-    clean_plate: NDArray[np.uint8]
-    measurements: CalibrationMeasurements
+    clean_plate: CleanPlate
 
 
 CalibrationEvent = CleanPlateCaptureRequested | CleanPlateCaptureRejected | CleanPlateCaptured
@@ -74,18 +97,18 @@ class CalibrationView:
     session_state: SessionState
     phase: CalibrationPhase
     captured_frames: int
-    burst_size: int
-    message: str
+    configuration: CalibrationConfig
     target_selection_available: bool
+    confirmation_visible: bool
     measurements: CalibrationMeasurements | None = None
-    rejection_reasons: tuple[str, ...] = ()
+    rejection_reasons: tuple[CalibrationRejectionReason, ...] = ()
 
 
 @dataclass(frozen=True)
 class CleanPlateValidationResult:
-    clean_plate: NDArray[np.uint8] | None
+    clean_plate: CleanPlate | None
     measurements: CalibrationMeasurements
-    rejection_reasons: tuple[str, ...]
+    rejection_reasons: tuple[CalibrationRejectionReason, ...]
 
 
 class CleanPlateValidator:
@@ -116,19 +139,18 @@ class CleanPlateValidator:
             exposure_range=max(luminance) - min(luminance),
         )
 
-        reasons: list[str] = []
+        reasons: list[CalibrationRejectionReason] = []
         if measurements.motion_score > self._configuration.maximum_motion_score:
-            reasons.append("motion or scene instability")
+            reasons.append(CalibrationRejectionReason.MOTION_OR_SCENE_INSTABILITY)
         if measurements.minimum_sharpness_score < self._configuration.minimum_sharpness_score:
-            reasons.append("image is too blurry")
+            reasons.append(CalibrationRejectionReason.IMAGE_TOO_BLURRY)
         if measurements.exposure_range > self._configuration.maximum_exposure_range:
-            reasons.append("exposure instability")
+            reasons.append(CalibrationRejectionReason.EXPOSURE_INSTABILITY)
         if reasons:
             return CleanPlateValidationResult(None, measurements, tuple(reasons))
 
-        clean_plate = np.median(np.stack(frames), axis=0).astype(np.uint8)
-        clean_plate.setflags(write=False)
-        return CleanPlateValidationResult(clean_plate, measurements, ())
+        pixels = np.median(np.stack(frames), axis=0).astype(np.uint8)
+        return CleanPlateValidationResult(CleanPlate(pixels, measurements), measurements, ())
 
 
 class CleanPlateCalibration:
@@ -139,18 +161,21 @@ class CleanPlateCalibration:
         configuration: CalibrationConfig,
         *,
         validator: CleanPlateValidator | None = None,
+        clock: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         self._configuration = configuration
         self._validator = validator or CleanPlateValidator(configuration)
+        self._clock = clock
         self._lock = threading.Lock()
         self._phase = CalibrationPhase.WAITING
         self._burst: list[NDArray[np.uint8]] = []
-        self._clean_plate: NDArray[np.uint8] | None = None
+        self._clean_plate: CleanPlate | None = None
         self._measurements: CalibrationMeasurements | None = None
-        self._rejection_reasons: tuple[str, ...] = ()
+        self._rejection_reasons: tuple[CalibrationRejectionReason, ...] = ()
         self._events: list[CalibrationEvent] = []
         self._validation_worker: threading.Thread | None = None
         self._failure: BaseException | None = None
+        self._calibrated_at_ns: int | None = None
 
     def request_capture(self) -> bool:
         with self._lock:
@@ -160,6 +185,7 @@ class CleanPlateCalibration:
             self._burst.clear()
             self._measurements = None
             self._rejection_reasons = ()
+            self._calibrated_at_ns = None
             self._events.append(CleanPlateCaptureRequested(self._configuration.burst_size))
             return True
 
@@ -190,19 +216,24 @@ class CleanPlateCalibration:
                 if self._phase is CalibrationPhase.CALIBRATED
                 else SessionState.CALIBRATING
             )
+            confirmation_visible = (
+                self._calibrated_at_ns is not None
+                and self._clock() - self._calibrated_at_ns
+                < int(self._configuration.confirmation_seconds * 1_000_000_000)
+            )
             return CalibrationView(
                 session_state=state,
                 phase=self._phase,
                 captured_frames=len(self._burst),
-                burst_size=self._configuration.burst_size,
-                message=_message(self._phase, len(self._burst), self._configuration.burst_size),
+                configuration=self._configuration,
                 target_selection_available=state is SessionState.READY,
+                confirmation_visible=confirmation_visible,
                 measurements=self._measurements,
                 rejection_reasons=self._rejection_reasons,
             )
 
     @property
-    def clean_plate(self) -> NDArray[np.uint8] | None:
+    def clean_plate(self) -> CleanPlate | None:
         with self._lock:
             return self._clean_plate
 
@@ -241,17 +272,6 @@ class CleanPlateCalibration:
                 )
                 return
             self._clean_plate = result.clean_plate
+            self._calibrated_at_ns = self._clock()
             self._phase = CalibrationPhase.CALIBRATED
-            self._events.append(CleanPlateCaptured(result.clean_plate, result.measurements))
-
-
-def _message(phase: CalibrationPhase, captured_frames: int, burst_size: int) -> str:
-    if phase is CalibrationPhase.WAITING:
-        return "Remove the Target, then press c to capture the Clean Plate"
-    if phase is CalibrationPhase.CAPTURING:
-        return f"Capturing Clean Plate {captured_frames}/{burst_size} — hold still"
-    if phase is CalibrationPhase.VALIDATING:
-        return "Validating Clean Plate — hold still"
-    if phase is CalibrationPhase.REJECTED:
-        return "Calibration rejected — Retry with a still, well-lit scene"
-    return "Calibrated"
+            self._events.append(CleanPlateCaptured(result.clean_plate))
