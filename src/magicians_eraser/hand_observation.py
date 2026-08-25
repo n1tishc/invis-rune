@@ -12,6 +12,7 @@ from typing import Any, Protocol, Self
 import cv2
 import numpy as np
 
+from magicians_eraser.live_io import LatestValueSlot
 from magicians_eraser.temporal import FramePacket
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -43,8 +44,16 @@ class DetectedHand:
 
 
 @dataclass(frozen=True)
+class HandIdentity:
+    sequence: int
+
+    def __str__(self) -> str:
+        return f"hand-{self.sequence}"
+
+
+@dataclass(frozen=True)
 class ObservedHand:
-    hand_id: str
+    hand_id: HandIdentity
     handedness: Handedness
     handedness_score: float
     landmarks: tuple[NormalizedLandmark, ...]
@@ -85,7 +94,7 @@ class HandObservationConfig:
 
 @dataclass
 class _HandTrack:
-    hand_id: str
+    hand_id: HandIdentity
     handedness: Handedness
     wrist: NormalizedLandmark
     pinching: bool = False
@@ -98,7 +107,7 @@ class HandObservationTracker:
 
     def __init__(self, configuration: HandObservationConfig = HandObservationConfig()) -> None:
         self._configuration = configuration
-        self._tracks: dict[str, _HandTrack] = {}
+        self._tracks: dict[HandIdentity, _HandTrack] = {}
         self._next_identity = 1
         self._latest: HandObservation | None = None
 
@@ -121,7 +130,7 @@ class HandObservationTracker:
 
         assignments = self._assign_tracks(detections)
         observed_hands: list[ObservedHand] = []
-        next_tracks: dict[str, _HandTrack] = {}
+        next_tracks: dict[HandIdentity, _HandTrack] = {}
         for detection, track in assignments:
             pinch_ratio = _pinch_ratio(detection.landmarks)
             candidate = (
@@ -184,7 +193,7 @@ class HandObservationTracker:
                 > self._configuration.identity_maximum_wrist_distance
             ):
                 nearest = _HandTrack(
-                    hand_id=f"hand-{self._next_identity}",
+                    hand_id=HandIdentity(self._next_identity),
                     handedness=detection.handedness,
                     wrist=detection.landmarks[0],
                 )
@@ -201,6 +210,11 @@ class HandObserver(Protocol):
 
     def submit(self, frame: FramePacket) -> None: ...
 
+    def observation_for(self, frame_id: int) -> HandObservation | None: ...
+
+    @property
+    def dropped_frames(self) -> int: ...
+
     def raise_if_failed(self) -> None: ...
 
     def close(self) -> None: ...
@@ -210,6 +224,29 @@ class HandObserver(Protocol):
 class _SubmittedFrame:
     frame_id: int
     captured_at_ns: int
+
+
+class NullHandObserver:
+    @property
+    def latest(self) -> HandObservation | None:
+        return None
+
+    @property
+    def dropped_frames(self) -> int:
+        return 0
+
+    def submit(self, frame: FramePacket) -> None:
+        del frame
+
+    def observation_for(self, frame_id: int) -> HandObservation | None:
+        del frame_id
+        return None
+
+    def raise_if_failed(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class MediaPipeHandObserver:
@@ -228,9 +265,16 @@ class MediaPipeHandObserver:
         self._tracker = tracker or HandObservationTracker()
         self._clock = clock
         self._lock = threading.RLock()
+        self._input: LatestValueSlot[FramePacket] = LatestValueSlot()
         self._pending: dict[int, _SubmittedFrame] = {}
         self._next_timestamp_ms = 0
+        self._dropped_callbacks = 0
         self._failure: BaseException | None = None
+        self._worker = threading.Thread(
+            target=self._submit_latest,
+            name="hand-observation-submitter",
+        )
+        self._worker.start()
 
     @classmethod
     def open(
@@ -266,7 +310,29 @@ class MediaPipeHandObserver:
         with self._lock:
             return self._tracker.latest
 
+    @property
+    def dropped_frames(self) -> int:
+        with self._lock:
+            return self._input.dropped_values + self._dropped_callbacks
+
     def submit(self, frame: FramePacket) -> None:
+        self._input.publish(frame)
+
+    def observation_for(self, frame_id: int) -> HandObservation | None:
+        observation = self.latest
+        if observation is not None and observation.source_frame_id == frame_id:
+            return observation
+        return None
+
+    def _submit_latest(self) -> None:
+        try:
+            while (frame := self._input.receive()) is not None:
+                self._detect_async(frame)
+        except BaseException as error:
+            with self._lock:
+                self._failure = error
+
+    def _detect_async(self, frame: FramePacket) -> None:
         rgb = cv2.cvtColor(frame.bgr, cv2.COLOR_BGR2RGB)
         image = self._image_factory(rgb)
         with self._lock:
@@ -278,12 +344,8 @@ class MediaPipeHandObserver:
             )
             while len(self._pending) > 64:
                 del self._pending[min(self._pending)]
-        try:
-            self._landmarker.detect_async(image, timestamp_ms)
-        except BaseException:
-            with self._lock:
-                self._pending.pop(timestamp_ms, None)
-            raise
+                self._dropped_callbacks += 1
+        self._landmarker.detect_async(image, timestamp_ms)
 
     def raise_if_failed(self) -> None:
         with self._lock:
@@ -292,6 +354,8 @@ class MediaPipeHandObserver:
             raise RuntimeError("hand observation callback failed") from failure
 
     def close(self) -> None:
+        self._input.close()
+        self._worker.join()
         self._landmarker.close()
 
     def _accept_result(self, result: Any, unused_image: Any, timestamp_ms: int) -> None:
@@ -312,6 +376,7 @@ class MediaPipeHandObserver:
                 for older_timestamp in tuple(self._pending):
                     if older_timestamp < timestamp_ms:
                         del self._pending[older_timestamp]
+                        self._dropped_callbacks += 1
                 self._tracker.observe(
                     source_frame_id=submitted.frame_id,
                     source_captured_at_ns=submitted.captured_at_ns,

@@ -89,7 +89,9 @@ observes up to two hands in live-stream mode. Presentation Mode does not show ha
 skeletons or raw gesture diagnostics. Debug Mode adds normalized landmarks, stable
 session hand identities, handedness, palm-relative pinch ratios and stable pinch
 states, open-palm classification, source frame identity, and callback timing. These
-states are observations only; Ticket 07 does not yet draw a Lasso or trigger Reveal.
+appear in a source-frame-labeled diagnostic panel; delayed landmarks are never
+overlaid as though they belong to a newer live frame. The states are observations
+only; Ticket 07 does not yet draw a Lasso or trigger Reveal.
 Use `--hand-model /path/to/hand_landmarker.task` only to select another local copy of
 the same pinned, checksummed task asset.
 

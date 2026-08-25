@@ -82,7 +82,8 @@ class OpenCVCameraSessionDisplay:
                 f"end-to-end={diagnostics.end_to_end_ms:.1f} ms",
                 f"drops capture={diagnostics.dropped_capture_frames} "
                 f"processing={diagnostics.dropped_processing_frames} "
-                f"display={diagnostics.dropped_display_frames}",
+                f"display={diagnostics.dropped_display_frames} "
+                f"hands={diagnostics.dropped_hand_frames}",
                 f"session={diagnostics.calibration.session_state.value} "
                 f"calibration={diagnostics.calibration.phase.value} "
                 f"burst={diagnostics.calibration.captured_frames}/"
@@ -109,13 +110,14 @@ class OpenCVCameraSessionDisplay:
                         for reason in diagnostics.calibration.rejection_reasons
                     )
                 )
-            if diagnostics.hand_observation is None:
+            debug_observation = diagnostics.hand_debug_observation
+            if debug_observation is None:
                 lines.append("hands=waiting")
             else:
                 lines.append(
-                    f"hands frame={diagnostics.hand_observation.source_frame_id} "
-                    f"count={len(diagnostics.hand_observation.hands)} "
-                    f"callback={diagnostics.hand_observation.callback_ms:.1f} ms"
+                    f"hands source frame={debug_observation.source_frame_id} "
+                    f"count={len(debug_observation.hands)} "
+                    f"callback={debug_observation.callback_ms:.1f} ms"
                 )
             for index, line in enumerate(lines):
                 cv2.putText(
@@ -213,7 +215,8 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
         "Drops: "
         f"capture={result.dropped_capture_frames}, "
         f"processing={result.dropped_processing_frames}, "
-        f"display={result.dropped_display_frames}"
+        f"display={result.dropped_display_frames}, "
+        f"hands={result.dropped_hand_frames}"
     )
     print(
         f"Timing p50: capture interval={result.capture_interval_p50_ms:.1f} ms, "
@@ -241,8 +244,8 @@ def render_camera_frame(
         rendered = diagnostics.clean_plate.pixels.copy()
     else:
         rendered = frame.frame.bgr.copy()
-    if debug and diagnostics.hand_observation is not None:
-        _draw_hand_observation(rendered, diagnostics.hand_observation)
+    if debug and diagnostics.hand_debug_observation is not None:
+        _draw_hand_debug_panel(rendered, diagnostics.hand_debug_observation)
     return rendered
 
 
@@ -271,10 +274,31 @@ _HAND_CONNECTIONS = (
 )
 
 
-def _draw_hand_observation(image: NDArray[np.uint8], observation: HandObservation) -> None:
+def _draw_hand_debug_panel(image: NDArray[np.uint8], observation: HandObservation) -> None:
     height, width = image.shape[:2]
+    panel_width = max(2, round(width * 0.28))
+    panel_height = max(2, round(height * 0.38))
+    panel_left = max(0, width - panel_width - 12)
+    panel_top = min(12, max(0, height - panel_height))
+    cv2.rectangle(
+        image,
+        (panel_left, panel_top),
+        (width - 1, min(height - 1, panel_top + panel_height)),
+        (20, 20, 20),
+        -1,
+    )
     for hand in observation.hands:
-        points = tuple(_pixel(landmark.x, landmark.y, width, height) for landmark in hand.landmarks)
+        points = tuple(
+            _panel_pixel(
+                landmark.x,
+                landmark.y,
+                panel_left,
+                panel_top,
+                panel_width,
+                panel_height,
+            )
+            for landmark in hand.landmarks
+        )
         for start, finish in _HAND_CONNECTIONS:
             cv2.line(image, points[start], points[finish], (0, 220, 255), 2, cv2.LINE_AA)
         for point in points:
@@ -300,10 +324,17 @@ def _draw_hand_label(image: NDArray[np.uint8], hand: ObservedHand, wrist: tuple[
     )
 
 
-def _pixel(x: float, y: float, width: int, height: int) -> tuple[int, int]:
+def _panel_pixel(
+    x: float,
+    y: float,
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+) -> tuple[int, int]:
     return (
-        min(width - 1, max(0, round(x * (width - 1)))),
-        min(height - 1, max(0, round(y * (height - 1)))),
+        left + min(width - 1, max(0, round(x * (width - 1)))),
+        top + min(height - 1, max(0, round(y * (height - 1)))),
     )
 
 

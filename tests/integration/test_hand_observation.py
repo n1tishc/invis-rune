@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import unittest
 from collections.abc import Sequence
 
@@ -20,6 +21,7 @@ from magicians_eraser.hand_observation import (
     HandObservation,
     HandObservationConfig,
     HandObservationTracker,
+    MediaPipeHandObserver,
     NormalizedLandmark,
 )
 from magicians_eraser.temporal import FramePacket
@@ -138,7 +140,7 @@ class HandObservationCoordinatorTests(unittest.TestCase):
 
         result = CameraSession(
             configuration=CameraSessionConfig(handoff_poll_seconds=0.001),
-            source=_Source(frames),
+            source=_PacedSource(frames, display),
             processor=IdentityFrameProcessor(),
             display=display,
             hand_observer=observer,
@@ -157,6 +159,82 @@ class HandObservationCoordinatorTests(unittest.TestCase):
             debug=True,
         )
         self.assertTrue(debug_render.any())
+
+    def test_stale_hand_observation_is_not_applied_to_a_newer_display_frame(self) -> None:
+        observer = _StaleObserver()
+        display = _ObservationDisplay(quit_after=2)
+        source = _PacedSource(tuple(_frame(index) for index in range(2)), display)
+
+        CameraSession(
+            configuration=CameraSessionConfig(handoff_poll_seconds=0.001),
+            source=source,
+            processor=IdentityFrameProcessor(),
+            display=display,
+            hand_observer=observer,
+        ).run()
+
+        observations = [item.hand_observation for item in display.diagnostics]
+        self.assertIsNotNone(observations[0])
+        self.assertIsNone(observations[1])
+        delayed_debug_observation = display.diagnostics[1].hand_debug_observation
+        self.assertIsNotNone(delayed_debug_observation)
+        assert delayed_debug_observation is not None
+        self.assertEqual(delayed_debug_observation.source_frame_id, 0)
+        self.assertTrue(
+            render_camera_frame(
+                display.processed_frames[1],
+                display.diagnostics[1],
+                debug=True,
+            ).any()
+        )
+
+    def test_scripted_camera_observes_two_hands_hysteresis_scale_loss_and_stale_results(
+        self,
+    ) -> None:
+        display = _ObservationDisplay(quit_after=4)
+        observer = _ScenarioObserver()
+
+        CameraSession(
+            configuration=CameraSessionConfig(handoff_poll_seconds=0.001),
+            source=_PacedSource(tuple(_frame(index) for index in range(4)), display),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            hand_observer=observer,
+        ).run()
+
+        observations = [item.hand_observation for item in display.diagnostics]
+        self.assertTrue(all(item is not None for item in observations))
+        first, second, lost, returned = observations
+        assert first is not None and second is not None
+        assert lost is not None and returned is not None
+        first_ids = {hand.handedness: hand.hand_id for hand in first.hands}
+        second_ids = {hand.handedness: hand.hand_id for hand in second.hands}
+        self.assertEqual(first_ids, second_ids)
+        self.assertTrue(all(hand.pinching for hand in second.hands))
+        self.assertTrue(any(hand.open_palm for hand in second.hands))
+        self.assertTrue(all(abs(hand.pinch_ratio - 0.2) < 1e-6 for hand in second.hands))
+        self.assertEqual(lost.hands, ())
+        self.assertEqual(returned.source_frame_id, 3)
+        self.assertNotIn(returned.hands[0].hand_id, first_ids.values())
+
+    def test_hand_submission_uses_a_capacity_one_latest_frame_handoff(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        landmarker = _BlockingLandmarker(started, release)
+        observer = MediaPipeHandObserver(landmarker, lambda image: image)
+
+        observer.submit(_frame(0))
+        self.assertTrue(started.wait(timeout=1.0))
+        for frame_id in range(1, 6):
+            observer.submit(_frame(frame_id))
+        self.assertGreaterEqual(observer.dropped_frames, 3)
+
+        release.set()
+        observer.close()
+        self.assertTrue(landmarker.closed)
+        self.assertFalse(
+            any(thread.name == "hand-observation-submitter" for thread in threading.enumerate())
+        )
 
 
 def _frame(frame_id: int) -> FramePacket:
@@ -202,16 +280,80 @@ class _ScriptedObserver:
     def raise_if_failed(self) -> None:
         pass
 
+    @property
+    def dropped_frames(self) -> int:
+        return 0
+
+    def observation_for(self, frame_id: int) -> HandObservation | None:
+        if self.latest is not None and self.latest.source_frame_id == frame_id:
+            return self.latest
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _StaleObserver(_ScriptedObserver):
+    def submit(self, frame: FramePacket) -> None:
+        if self.latest is None:
+            super().submit(frame)
+
+
+class _ScenarioObserver(_ScriptedObserver):
+    def __init__(self) -> None:
+        super().__init__()
+        self._tracker = HandObservationTracker(HandObservationConfig(stable_frames=2))
+
+    def submit(self, frame: FramePacket) -> None:
+        scenarios = {
+            0: (
+                _hand(Handedness.LEFT, 0.2, 0.10, 0.2),
+                _hand(Handedness.RIGHT, 0.8, 0.20, 0.2),
+            ),
+            1: (
+                _hand(Handedness.RIGHT, 0.78, 0.30, 0.2, open_palm=True),
+                _hand(Handedness.LEFT, 0.22, 0.15, 0.2),
+            ),
+            2: (),
+            3: (_hand(Handedness.LEFT, 0.3, 0.20, 0.8),),
+        }
+        self.latest = self._tracker.observe(
+            source_frame_id=frame.frame_id,
+            source_captured_at_ns=frame.captured_at_ns,
+            observed_at_ns=frame.captured_at_ns + 1_000_000,
+            detections=scenarios[frame.frame_id],
+        )
+        if frame.frame_id == 3:
+            self.latest = self._tracker.observe(
+                source_frame_id=2,
+                source_captured_at_ns=frame.captured_at_ns - 10_000_000,
+                observed_at_ns=frame.captured_at_ns + 2_000_000,
+                detections=(_hand(Handedness.RIGHT, 0.9, 0.2, 0.2),),
+            )
+
+
+class _BlockingLandmarker:
+    def __init__(self, started: threading.Event, release: threading.Event) -> None:
+        self._started = started
+        self._release = release
+        self.closed = False
+
+    def detect_async(self, image: object, timestamp_ms: int) -> None:
+        del image, timestamp_ms
+        self._started.set()
+        self._release.wait(timeout=1.0)
+
     def close(self) -> None:
         self.closed = True
 
 
 class _ObservationDisplay:
-    def __init__(self) -> None:
+    def __init__(self, *, quit_after: int = 1) -> None:
         self.diagnostics: list[DisplayDiagnostics] = []
         self.debug_states: list[bool] = []
         self.processed_frames: list[ProcessedFrame] = []
         self.rendered_frames: list[np.ndarray[tuple[int, ...], np.dtype[np.uint8]]] = []
+        self._quit_after = quit_after
 
     def show(
         self,
@@ -226,10 +368,29 @@ class _ObservationDisplay:
         self.rendered_frames.append(render_camera_frame(frame, diagnostics, debug=debug))
 
     def poll(self) -> CameraCommand:
-        return CameraCommand.QUIT if self.diagnostics else CameraCommand.CONTINUE
+        return (
+            CameraCommand.QUIT
+            if len(self.diagnostics) >= self._quit_after
+            else CameraCommand.CONTINUE
+        )
 
     def close(self) -> None:
         pass
+
+
+class _PacedSource(_Source):
+    def __init__(self, frames: Sequence[FramePacket], display: _ObservationDisplay) -> None:
+        super().__init__(frames)
+        self._display = display
+        self._submitted = 0
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
+        if self._submitted > len(self._display.diagnostics):
+            return None
+        frame = super().read(timeout_seconds)
+        if frame is not None:
+            self._submitted += 1
+        return frame
 
 
 def _hand(
