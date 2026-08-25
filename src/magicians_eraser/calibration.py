@@ -38,7 +38,6 @@ class CalibrationConfig:
     maximum_motion_score: float = 4.0
     minimum_sharpness_score: float = 35.0
     maximum_exposure_range: float = 8.0
-    confirmation_seconds: float = 1.0
 
     def __post_init__(self) -> None:
         if self.burst_size < 3:
@@ -49,8 +48,6 @@ class CalibrationConfig:
             raise ValueError("minimum calibration sharpness score must not be negative")
         if self.maximum_exposure_range < 0:
             raise ValueError("maximum calibration exposure range must not be negative")
-        if self.confirmation_seconds <= 0:
-            raise ValueError("calibration confirmation duration must be positive")
 
 
 @dataclass(frozen=True)
@@ -99,7 +96,7 @@ class CalibrationView:
     captured_frames: int
     configuration: CalibrationConfig
     target_selection_available: bool
-    confirmation_visible: bool
+    calibrated_at_ns: int | None
     measurements: CalibrationMeasurements | None = None
     rejection_reasons: tuple[CalibrationRejectionReason, ...] = ()
 
@@ -216,18 +213,13 @@ class CleanPlateCalibration:
                 if self._phase is CalibrationPhase.CALIBRATED
                 else SessionState.CALIBRATING
             )
-            confirmation_visible = (
-                self._calibrated_at_ns is not None
-                and self._clock() - self._calibrated_at_ns
-                < int(self._configuration.confirmation_seconds * 1_000_000_000)
-            )
             return CalibrationView(
                 session_state=state,
                 phase=self._phase,
                 captured_frames=len(self._burst),
                 configuration=self._configuration,
                 target_selection_available=state is SessionState.READY,
-                confirmation_visible=confirmation_visible,
+                calibrated_at_ns=self._calibrated_at_ns,
                 measurements=self._measurements,
                 rejection_reasons=self._rejection_reasons,
             )

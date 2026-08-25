@@ -12,7 +12,6 @@ from numpy.typing import NDArray
 from magicians_eraser.calibration import (
     CalibrationPhase,
     CalibrationRejectionReason,
-    CalibrationView,
 )
 from magicians_eraser.camera_session import (
     CameraCommand,
@@ -108,7 +107,7 @@ class OpenCVCameraSessionDisplay:
                     2,
                     cv2.LINE_AA,
                 )
-        if calibration_message := calibration_presentation_message(diagnostics.calibration):
+        if calibration_message := calibration_presentation_message(diagnostics):
             cv2.putText(
                 displayed,
                 calibration_message,
@@ -203,12 +202,13 @@ def render_camera_frame(
     frame: ProcessedFrame,
     diagnostics: DisplayDiagnostics,
 ) -> NDArray[np.uint8]:
-    if diagnostics.calibration.confirmation_visible and diagnostics.clean_plate is not None:
+    if calibration_confirmation_visible(diagnostics) and diagnostics.clean_plate is not None:
         return diagnostics.clean_plate.pixels.copy()
     return frame.frame.bgr.copy()
 
 
-def calibration_presentation_message(calibration: CalibrationView) -> str | None:
+def calibration_presentation_message(diagnostics: DisplayDiagnostics) -> str | None:
+    calibration = diagnostics.calibration
     if calibration.phase is CalibrationPhase.WAITING:
         return "Remove the Target, then press c to capture the Clean Plate"
     if calibration.phase is CalibrationPhase.CAPTURING:
@@ -220,9 +220,20 @@ def calibration_presentation_message(calibration: CalibrationView) -> str | None
         return "Validating Clean Plate — hold still"
     if calibration.phase is CalibrationPhase.REJECTED:
         return "Calibration rejected — Retry with a still, well-lit scene"
-    if calibration.confirmation_visible:
+    if calibration_confirmation_visible(diagnostics):
         return "Calibrated"
     return None
+
+
+def calibration_confirmation_visible(diagnostics: DisplayDiagnostics) -> bool:
+    calibrated_at_ns = diagnostics.calibration.calibrated_at_ns
+    if calibrated_at_ns is None:
+        return False
+    duration_ns = int(
+        diagnostics.configuration.presentation.calibration_confirmation_seconds * 1_000_000_000
+    )
+    elapsed_ns = diagnostics.presented_at_ns - calibrated_at_ns
+    return 0 <= elapsed_ns < duration_ns
 
 
 def rejection_reason_label(reason: CalibrationRejectionReason) -> str:

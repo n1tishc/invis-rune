@@ -28,12 +28,22 @@ class CameraCommand(Enum):
 
 
 @dataclass(frozen=True)
+class PresentationConfig:
+    calibration_confirmation_seconds: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.calibration_confirmation_seconds <= 0:
+            raise ValueError("calibration confirmation duration must be positive")
+
+
+@dataclass(frozen=True)
 class CameraSessionConfig:
     camera_id: int = 0
     width: int = 1280
     height: int = 720
     handoff_poll_seconds: float = 0.005
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
+    presentation: PresentationConfig = field(default_factory=PresentationConfig)
 
     def __post_init__(self) -> None:
         if self.camera_id < 0:
@@ -69,6 +79,7 @@ class DisplayDiagnostics:
     end_to_end_ms: float
     calibration: CalibrationView
     clean_plate: CleanPlate | None
+    presented_at_ns: int
 
 
 @dataclass(frozen=True)
@@ -201,6 +212,7 @@ class _SessionMetrics:
             end_to_end_ms=end_to_end_ms,
             calibration=calibration,
             clean_plate=clean_plate,
+            presented_at_ns=presented_at_ns,
         )
 
     def result(

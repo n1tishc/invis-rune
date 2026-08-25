@@ -24,6 +24,7 @@ from magicians_eraser.camera_session import (
     CameraSession,
     CameraSessionConfig,
     DisplayDiagnostics,
+    PresentationConfig,
     ProcessedFrame,
 )
 from magicians_eraser.camera_session_cli import (
@@ -70,7 +71,10 @@ class CleanPlateSessionTests(unittest.TestCase):
         self.assertTrue(any(view.phase is CalibrationPhase.CAPTURING for view in display.views))
         self.assertTrue(any(view.phase is CalibrationPhase.CALIBRATED for view in display.views))
         self.assertTrue(
-            any(calibration_presentation_message(view) == "Calibrated" for view in display.views)
+            any(
+                calibration_presentation_message(diagnostics) == "Calibrated"
+                for diagnostics in display.diagnostics
+            )
         )
         self.assertTrue(any(np.all(rendered == 11) for rendered in display.rendered_frames))
 
@@ -108,7 +112,12 @@ class CleanPlateSessionTests(unittest.TestCase):
             view for view in display.views if view.phase is CalibrationPhase.REJECTED
         ]
         self.assertTrue(rejection_views)
-        self.assertIn("Retry", calibration_presentation_message(rejection_views[-1]) or "")
+        rejection_diagnostics = next(
+            diagnostics
+            for diagnostics in reversed(display.diagnostics)
+            if diagnostics.calibration.phase is CalibrationPhase.REJECTED
+        )
+        self.assertIn("Retry", calibration_presentation_message(rejection_diagnostics) or "")
         self.assertIn(
             CalibrationRejectionReason.MOTION_OR_SCENE_INSTABILITY,
             rejection_views[-1].rejection_reasons,
@@ -149,7 +158,6 @@ class CleanPlateSessionTests(unittest.TestCase):
             maximum_motion_score=3.0,
             minimum_sharpness_score=0.0,
             maximum_exposure_range=3.0,
-            confirmation_seconds=1.0,
         )
         clock = _ManualClock(5_000_000_000)
         calibration = CleanPlateCalibration(configuration, clock=clock)
@@ -158,21 +166,25 @@ class CleanPlateSessionTests(unittest.TestCase):
         CameraSession(
             configuration=CameraSessionConfig(
                 calibration=configuration,
+                presentation=PresentationConfig(calibration_confirmation_seconds=1.0),
                 handoff_poll_seconds=0.001,
             ),
             source=_RepeatingSource(tuple(_frame(index, 10 + index) for index in range(8))),
             processor=_IdentityProcessor(),
             display=display,
+            clock=clock,
             calibration=calibration,
         ).run()
 
-        confirmation_views = [
-            view for view in display.views if view.phase is CalibrationPhase.CALIBRATED
+        confirmation_diagnostics = [
+            diagnostics
+            for diagnostics in display.diagnostics
+            if diagnostics.calibration.phase is CalibrationPhase.CALIBRATED
         ]
-        self.assertTrue(confirmation_views[0].confirmation_visible)
-        self.assertFalse(confirmation_views[-1].confirmation_visible)
-        self.assertEqual(calibration_presentation_message(confirmation_views[0]), "Calibrated")
-        self.assertIsNone(calibration_presentation_message(confirmation_views[-1]))
+        self.assertEqual(
+            calibration_presentation_message(confirmation_diagnostics[0]), "Calibrated"
+        )
+        self.assertIsNone(calibration_presentation_message(confirmation_diagnostics[-1]))
 
 
 def _frame(frame_id: int, value: int) -> FramePacket:
@@ -215,6 +227,7 @@ class _IdentityProcessor:
 class _CalibrationDisplay:
     def __init__(self, *, toggle_debug: bool = False, quit_on_rejection: bool = False) -> None:
         self.views: list[CalibrationView] = []
+        self.diagnostics: list[DisplayDiagnostics] = []
         self.rendered_frames: list[NDArray[np.uint8]] = []
         self.debug_states: list[bool] = []
         self._capture_requested = False
@@ -231,6 +244,7 @@ class _CalibrationDisplay:
         debug: bool,
     ) -> None:
         self.views.append(diagnostics.calibration)
+        self.diagnostics.append(diagnostics)
         self.rendered_frames.append(render_camera_frame(frame, diagnostics))
         self.debug_states.append(debug)
         if diagnostics.calibration.phase is CalibrationPhase.CALIBRATED:
@@ -287,14 +301,18 @@ class _ExpiringConfirmationDisplay(_CalibrationDisplay):
         debug: bool,
     ) -> None:
         self.views.append(diagnostics.calibration)
+        self.diagnostics.append(diagnostics)
         self.rendered_frames.append(render_camera_frame(frame, diagnostics))
         self.debug_states.append(debug)
-        if diagnostics.calibration.confirmation_visible and not self._saw_confirmation:
+        if (
+            calibration_presentation_message(diagnostics) == "Calibrated"
+            and not self._saw_confirmation
+        ):
             self._saw_confirmation = True
             self._clock.advance(1_100_000_000)
         elif (
             diagnostics.calibration.phase is CalibrationPhase.CALIBRATED
-            and not diagnostics.calibration.confirmation_visible
+            and calibration_presentation_message(diagnostics) is None
         ):
             self._terminal_phase = diagnostics.calibration.phase
 
