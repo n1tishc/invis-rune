@@ -6,7 +6,8 @@ EdgeTAM setup and recorded propagation. The revised Ticket 03 proves the indepen
 Clean Plate renderer at 720p while retaining the earlier live M2 tracker bakeoff as
 blocked engineering evidence: neither supported temporal backend reached the required
 15 displayed FPS on the tested M2. Ticket 04 adds the bounded, mirrored live-camera
-foundation used by the remaining interaction slices.
+foundation used by the remaining interaction slices. Ticket 05 adds explicit,
+motion-validated Clean Plate calibration before Target interaction can begin.
 
 ## Prepare the pinned environment
 
@@ -67,9 +68,17 @@ Keep the camera fixed, then launch the default webcam from the pinned environmen
 
 The command requests 1280 × 720, reports the camera's actual capture dimensions, and
 normalizes the native mirrored display to 1280 × 720. Presentation Mode is the
-default and contains no technical overlay. Press `d` to toggle Debug Mode, which
-shows the effective configuration, capture and display dimensions, frame timing,
-end-to-end timing, and dropped-frame counters. Press `q` to quit cleanly.
+default and contains no technical overlay. Remove potential Targets from the scene,
+keep the camera and scene still, then press `c`. The application captures a 12-frame
+burst, validates motion, sharpness, and exposure stability, and either shows
+`Calibrated` or asks you to retry. Target interaction remains unavailable until the
+burst is accepted.
+
+Press `d` to toggle Debug Mode, which shows the effective configuration, capture and
+display dimensions, frame timing, end-to-end timing, dropped-frame counters,
+calibration measurements, and any rejection reasons. Press `q` to quit cleanly. The
+accepted Clean Plate is a frozen per-pixel median of the burst; subsequent live
+frames never update it silently.
 
 Capture and background processing use independent capacity-one latest-value
 handoffs. If downstream work falls behind, stale frames are replaced and counted

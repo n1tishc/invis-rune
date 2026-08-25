@@ -3,17 +3,28 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from statistics import median
 from typing import Protocol
 
+import numpy as np
+from numpy.typing import NDArray
+
+from magicians_eraser.calibration import (
+    CalibrationConfig,
+    CalibrationEvent,
+    CalibrationView,
+    CleanPlateCalibration,
+    SessionState,
+)
 from magicians_eraser.live_io import LatestValueSlot
 from magicians_eraser.temporal import FramePacket
 
 
 class CameraCommand(Enum):
     CONTINUE = "continue"
+    CAPTURE_CLEAN_PLATE = "capture-clean-plate"
     TOGGLE_DEBUG = "toggle-debug"
     QUIT = "quit"
 
@@ -24,6 +35,7 @@ class CameraSessionConfig:
     width: int = 1280
     height: int = 720
     handoff_poll_seconds: float = 0.005
+    calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
 
     def __post_init__(self) -> None:
         if self.camera_id < 0:
@@ -57,6 +69,7 @@ class DisplayDiagnostics:
     display_interval_ms: float
     processing_ms: float
     end_to_end_ms: float
+    calibration: CalibrationView
 
 
 @dataclass(frozen=True)
@@ -70,6 +83,10 @@ class CameraSessionResult:
     processing_p50_ms: float
     end_to_end_p50_ms: float
     end_to_end_p95_ms: float
+    session_state: SessionState
+    target_selection_available: bool
+    clean_plate: NDArray[np.uint8] | None
+    events: tuple[CalibrationEvent, ...]
 
 
 class CameraFrameSource(Protocol):
@@ -159,6 +176,7 @@ class _SessionMetrics:
         processed: ProcessedFrame,
         presented_at_ns: int,
         runtime: _RuntimeSnapshot,
+        calibration: CalibrationView,
     ) -> DisplayDiagnostics:
         end_to_end_ms = (presented_at_ns - processed.frame.captured_at_ns) / 1_000_000
         display_interval_ms = 0.0
@@ -181,6 +199,7 @@ class _SessionMetrics:
             display_interval_ms=display_interval_ms,
             processing_ms=processed.processing_ms,
             end_to_end_ms=end_to_end_ms,
+            calibration=calibration,
         )
 
     def result(
@@ -188,6 +207,7 @@ class _SessionMetrics:
         *,
         displayed_frames: int,
         runtime: _RuntimeSnapshot,
+        calibration: CleanPlateCalibration,
     ) -> CameraSessionResult:
         return CameraSessionResult(
             displayed_frames=displayed_frames,
@@ -199,6 +219,10 @@ class _SessionMetrics:
             processing_p50_ms=_p50(self._processing_ms),
             end_to_end_p50_ms=_p50(self._end_to_end_ms),
             end_to_end_p95_ms=_percentile(self._end_to_end_ms, 0.95),
+            session_state=calibration.view.session_state,
+            target_selection_available=calibration.view.target_selection_available,
+            clean_plate=calibration.clean_plate,
+            events=calibration.events,
         )
 
 
@@ -213,12 +237,14 @@ class CameraSession:
         processor: FrameProcessor,
         display: CameraDisplay,
         clock: Callable[[], int] = time.monotonic_ns,
+        calibration: CleanPlateCalibration | None = None,
     ) -> None:
         self._configuration = configuration
         self._source = source
         self._processor = processor
         self._display = display
         self._clock = clock
+        self._calibration = calibration
 
     def run(self, *, initial_frame: FramePacket | None = None) -> CameraSessionResult:
         processing_input: LatestValueSlot[FramePacket] = LatestValueSlot()
@@ -232,6 +258,7 @@ class CameraSession:
         debug = False
         displayed_frames = 0
         metrics = _SessionMetrics()
+        calibration = self._calibration or CleanPlateCalibration(self._configuration.calibration)
         if initial_frame is not None:
             metrics.observe_capture(initial_frame)
             processing_input.publish(initial_frame)
@@ -240,13 +267,17 @@ class CameraSession:
                 command = self._display.poll()
                 if command is CameraCommand.QUIT:
                     break
+                if command is CameraCommand.CAPTURE_CLEAN_PLATE:
+                    calibration.request_capture()
                 if command is CameraCommand.TOGGLE_DEBUG:
                     debug = not debug
 
                 frame = self._source.read(self._configuration.handoff_poll_seconds)
                 if frame is not None:
                     metrics.observe_capture(frame)
+                    calibration.observe(frame)
                     processing_input.publish(frame)
+                calibration.raise_if_failed()
 
                 outcome = display_output.receive(self._configuration.handoff_poll_seconds)
                 if outcome is None:
@@ -257,6 +288,7 @@ class CameraSession:
                     processed=outcome,
                     presented_at_ns=self._clock(),
                     runtime=self._runtime_snapshot(processing_input, display_output),
+                    calibration=calibration.view,
                 )
                 self._display.show(outcome, diagnostics, debug=debug)
                 displayed_frames += 1
@@ -268,9 +300,11 @@ class CameraSession:
             display_output.close()
             self._processor.close()
             self._display.close()
+            calibration.close()
         return metrics.result(
             displayed_frames=displayed_frames,
             runtime=self._runtime_snapshot(processing_input, display_output),
+            calibration=calibration,
         )
 
     def _runtime_snapshot(

@@ -51,7 +51,7 @@ class OpenCVCameraSessionDisplay:
         self._require_owner_thread()
         displayed = frame.frame.bgr.copy()
         if debug:
-            lines = (
+            lines = [
                 f"camera={diagnostics.configuration.camera_id} "
                 f"requested={diagnostics.configuration.width}x{diagnostics.configuration.height}",
                 f"capture={_resolution(diagnostics.capture_resolution)} "
@@ -64,7 +64,20 @@ class OpenCVCameraSessionDisplay:
                 f"drops capture={diagnostics.dropped_capture_frames} "
                 f"processing={diagnostics.dropped_processing_frames} "
                 f"display={diagnostics.dropped_display_frames}",
-            )
+                f"session={diagnostics.calibration.session_state.value} "
+                f"calibration={diagnostics.calibration.phase.value} "
+                f"burst={diagnostics.calibration.captured_frames}/"
+                f"{diagnostics.calibration.burst_size}",
+            ]
+            measurements = diagnostics.calibration.measurements
+            if measurements is not None:
+                lines.append(
+                    f"calibration motion={measurements.motion_score:.2f} "
+                    f"sharpness={measurements.minimum_sharpness_score:.2f} "
+                    f"exposure range={measurements.exposure_range:.2f}"
+                )
+            if diagnostics.calibration.rejection_reasons:
+                lines.append("rejected: " + ", ".join(diagnostics.calibration.rejection_reasons))
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,
@@ -76,6 +89,17 @@ class OpenCVCameraSessionDisplay:
                     2,
                     cv2.LINE_AA,
                 )
+        calibration_message = diagnostics.calibration.message
+        cv2.putText(
+            displayed,
+            calibration_message,
+            (24, displayed.shape[0] - 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
         cv2.imshow(self.WINDOW_NAME, displayed)
 
     def poll(self) -> CameraCommand:
@@ -85,6 +109,8 @@ class OpenCVCameraSessionDisplay:
             return CameraCommand.QUIT
         if key == ord("d"):
             return CameraCommand.TOGGLE_DEBUG
+        if key == ord("c"):
+            return CameraCommand.CAPTURE_CLEAN_PLATE
         return CameraCommand.CONTINUE
 
     def close(self) -> None:
@@ -146,6 +172,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
     print(
         f"End-to-end: p50={result.end_to_end_p50_ms:.1f} ms, p95={result.end_to_end_p95_ms:.1f} ms"
     )
+    print(f"Session state: {result.session_state.value}")
     return 0
 
 
