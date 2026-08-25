@@ -23,6 +23,7 @@ from magicians_eraser.temporal import FramePacket
 class CameraCommand(Enum):
     CONTINUE = "continue"
     CAPTURE_CLEAN_PLATE = "capture-clean-plate"
+    RESET_SESSION = "reset-session"
     TOGGLE_DEBUG = "toggle-debug"
     QUIT = "quit"
 
@@ -285,6 +286,8 @@ class CameraSession:
                     break
                 if command is CameraCommand.CAPTURE_CLEAN_PLATE:
                     calibration.request_capture()
+                if command is CameraCommand.RESET_SESSION:
+                    calibration.request_reset()
                 if command is CameraCommand.TOGGLE_DEBUG:
                     debug = not debug
 

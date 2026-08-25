@@ -86,7 +86,14 @@ class CleanPlateCaptured:
     clean_plate: CleanPlate
 
 
-CalibrationEvent = CleanPlateCaptureRequested | CleanPlateCaptureRejected | CleanPlateCaptured
+@dataclass(frozen=True)
+class ResetRequested:
+    pass
+
+
+CalibrationEvent = (
+    CleanPlateCaptureRequested | CleanPlateCaptureRejected | CleanPlateCaptured | ResetRequested
+)
 
 
 @dataclass(frozen=True)
@@ -106,6 +113,12 @@ class CleanPlateValidationResult:
     clean_plate: CleanPlate | None
     measurements: CalibrationMeasurements
     rejection_reasons: tuple[CalibrationRejectionReason, ...]
+
+
+@dataclass(frozen=True)
+class _CalibrationValidation:
+    burst: tuple[NDArray[np.uint8], ...]
+    generation: int
 
 
 class CleanPlateValidator:
@@ -171,6 +184,8 @@ class CleanPlateCalibration:
         self._rejection_reasons: tuple[CalibrationRejectionReason, ...] = ()
         self._events: list[CalibrationEvent] = []
         self._validation_worker: threading.Thread | None = None
+        self._pending_validation: _CalibrationValidation | None = None
+        self._generation = 0
         self._failure: BaseException | None = None
         self._calibrated_at_ns: int | None = None
 
@@ -183,8 +198,22 @@ class CleanPlateCalibration:
             self._measurements = None
             self._rejection_reasons = ()
             self._calibrated_at_ns = None
+            self._failure = None
             self._events.append(CleanPlateCaptureRequested(self._configuration.burst_size))
             return True
+
+    def request_reset(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._phase = CalibrationPhase.WAITING
+            self._burst.clear()
+            self._pending_validation = None
+            self._clean_plate = None
+            self._measurements = None
+            self._rejection_reasons = ()
+            self._calibrated_at_ns = None
+            self._failure = None
+            self._events.append(ResetRequested())
 
     def observe(self, frame: FramePacket) -> None:
         worker: threading.Thread | None = None
@@ -196,12 +225,16 @@ class CleanPlateCalibration:
                 burst = tuple(self._burst)
                 self._burst.clear()
                 self._phase = CalibrationPhase.VALIDATING
-                worker = threading.Thread(
-                    target=self._validate,
-                    args=(burst,),
-                    name="clean-plate-validator",
-                )
-                self._validation_worker = worker
+                validation = _CalibrationValidation(burst, self._generation)
+                if self._validation_worker is None:
+                    worker = threading.Thread(
+                        target=self._validate,
+                        args=(validation,),
+                        name="clean-plate-validator",
+                    )
+                    self._validation_worker = worker
+                else:
+                    self._pending_validation = validation
         if worker is not None:
             worker.start()
 
@@ -247,23 +280,39 @@ class CleanPlateCalibration:
         if failure is not None:
             raise RuntimeError("Clean Plate validation failed") from failure
 
-    def _validate(self, burst: tuple[NDArray[np.uint8], ...]) -> None:
-        try:
-            result = self._validator.validate(burst)
-        except BaseException as error:
+    def _validate(self, validation: _CalibrationValidation) -> None:
+        while True:
+            try:
+                result = self._validator.validate(validation.burst)
+            except BaseException as error:
+                with self._lock:
+                    if validation.generation == self._generation:
+                        self._failure = error
+            else:
+                with self._lock:
+                    if (
+                        validation.generation == self._generation
+                        and self._phase is CalibrationPhase.VALIDATING
+                    ):
+                        self._publish_validation(result)
             with self._lock:
-                self._failure = error
+                pending = self._pending_validation
+                self._pending_validation = None
+                if pending is None:
+                    self._validation_worker = None
+                    return
+            validation = pending
+
+    def _publish_validation(self, result: CleanPlateValidationResult) -> None:
+        self._measurements = result.measurements
+        self._rejection_reasons = result.rejection_reasons
+        if result.clean_plate is None:
+            self._phase = CalibrationPhase.REJECTED
+            self._events.append(
+                CleanPlateCaptureRejected(result.rejection_reasons, result.measurements)
+            )
             return
-        with self._lock:
-            self._measurements = result.measurements
-            self._rejection_reasons = result.rejection_reasons
-            if result.clean_plate is None:
-                self._phase = CalibrationPhase.REJECTED
-                self._events.append(
-                    CleanPlateCaptureRejected(result.rejection_reasons, result.measurements)
-                )
-                return
-            self._clean_plate = result.clean_plate
-            self._calibrated_at_ns = self._clock()
-            self._phase = CalibrationPhase.CALIBRATED
-            self._events.append(CleanPlateCaptured(result.clean_plate))
+        self._clean_plate = result.clean_plate
+        self._calibrated_at_ns = self._clock()
+        self._phase = CalibrationPhase.CALIBRATED
+        self._events.append(CleanPlateCaptured(result.clean_plate))

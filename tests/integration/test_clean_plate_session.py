@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import unittest
 from collections.abc import Sequence
+from unittest.mock import patch
 
 import numpy as np
 from numpy.typing import NDArray
@@ -17,6 +18,7 @@ from magicians_eraser.calibration import (
     CleanPlateCaptureRejected,
     CleanPlateValidationResult,
     CleanPlateValidator,
+    ResetRequested,
     SessionState,
 )
 from magicians_eraser.camera_session import (
@@ -28,6 +30,7 @@ from magicians_eraser.camera_session import (
     ProcessedFrame,
 )
 from magicians_eraser.camera_session_cli import (
+    OpenCVCameraSessionDisplay,
     calibration_presentation_message,
     render_camera_frame,
 )
@@ -35,6 +38,146 @@ from magicians_eraser.temporal import FramePacket
 
 
 class CleanPlateSessionTests(unittest.TestCase):
+    def test_reset_discards_the_plate_until_an_explicit_recalibration(self) -> None:
+        configuration = CalibrationConfig(
+            burst_size=3,
+            maximum_motion_score=3.0,
+            minimum_sharpness_score=0.0,
+            maximum_exposure_range=3.0,
+        )
+        source = _MutableSource(value=10)
+        display = _ResetAndRecaptureDisplay(source)
+
+        session_configuration = CameraSessionConfig(
+            calibration=configuration,
+            handoff_poll_seconds=0.001,
+        )
+        result = CameraSession(
+            configuration=session_configuration,
+            source=source,
+            processor=_IdentityProcessor(),
+            display=display,
+        ).run()
+
+        self.assertEqual(result.session_state, SessionState.READY)
+        self.assertTrue(result.target_selection_available)
+        assert result.clean_plate is not None
+        self.assertTrue(np.all(result.clean_plate.pixels == 200))
+        self.assertEqual(sum(isinstance(event, ResetRequested) for event in result.events), 2)
+        self.assertEqual(sum(isinstance(event, CleanPlateCaptured) for event in result.events), 3)
+        self.assertEqual(len(display.after_reset), 2)
+        self.assertGreater(result.displayed_frames, 0)
+        self.assertGreater(result.capture_interval_p50_ms, 0.0)
+        self.assertTrue(source.closed)
+        for reset_view in display.after_reset:
+            self.assertFalse(reset_view.calibration.target_selection_available)
+            self.assertIsNone(reset_view.clean_plate)
+            self.assertEqual(reset_view.configuration, session_configuration)
+            self.assertEqual(
+                calibration_presentation_message(reset_view),
+                "Remove the Target, then press c to capture the Clean Plate",
+            )
+
+    def test_reset_while_validating_cannot_publish_the_obsolete_plate(self) -> None:
+        configuration = CalibrationConfig(
+            burst_size=3,
+            maximum_motion_score=3.0,
+            minimum_sharpness_score=0.0,
+            maximum_exposure_range=3.0,
+        )
+        validation_started = threading.Event()
+        release_validation = threading.Event()
+        validator = _ValidationConcurrencyProbe(
+            configuration,
+            validation_started,
+            release_validation,
+        )
+        calibration = CleanPlateCalibration(configuration, validator=validator)
+        source = _MutableSource(value=10)
+        display = _ResetDuringValidationDisplay(
+            source,
+            validation_started,
+            release_validation,
+        )
+
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                calibration=configuration,
+                handoff_poll_seconds=0.001,
+            ),
+            source=source,
+            processor=_IdentityProcessor(),
+            display=display,
+            calibration=calibration,
+        ).run()
+
+        self.assertEqual(validator.maximum_concurrent_validations, 1)
+        self.assertEqual(result.session_state, SessionState.READY)
+        assert result.clean_plate is not None
+        self.assertTrue(np.all(result.clean_plate.pixels == 200))
+        self.assertEqual(sum(isinstance(event, ResetRequested) for event in result.events), 1)
+        self.assertEqual(sum(isinstance(event, CleanPlateCaptured) for event in result.events), 1)
+
+    def test_reset_returns_each_other_reachable_phase_to_waiting(self) -> None:
+        scenarios = (
+            (
+                CalibrationPhase.WAITING,
+                CalibrationConfig(burst_size=3),
+                _MutableSource(value=10),
+            ),
+            (
+                CalibrationPhase.CAPTURING,
+                CalibrationConfig(burst_size=100),
+                _MutableSource(value=10),
+            ),
+            (
+                CalibrationPhase.REJECTED,
+                CalibrationConfig(
+                    burst_size=3,
+                    maximum_motion_score=5.0,
+                    minimum_sharpness_score=0.0,
+                    maximum_exposure_range=255.0,
+                ),
+                _AlternatingSource(),
+            ),
+        )
+        for target_phase, configuration, source in scenarios:
+            with self.subTest(phase=target_phase):
+                display = _ResetAtPhaseDisplay(target_phase)
+                result = CameraSession(
+                    configuration=CameraSessionConfig(
+                        calibration=configuration,
+                        handoff_poll_seconds=0.001,
+                    ),
+                    source=source,
+                    processor=_IdentityProcessor(),
+                    display=display,
+                ).run()
+
+                self.assertEqual(result.session_state, SessionState.CALIBRATING)
+                self.assertFalse(result.target_selection_available)
+                self.assertIsNone(result.clean_plate)
+                self.assertEqual(
+                    sum(isinstance(event, ResetRequested) for event in result.events), 1
+                )
+                if target_phase is CalibrationPhase.WAITING:
+                    self.assertEqual(len(result.events), 1)
+                assert display.after_reset is not None
+                self.assertEqual(display.after_reset.calibration.phase, CalibrationPhase.WAITING)
+                self.assertIsNone(display.after_reset.calibration.measurements)
+                self.assertEqual(display.after_reset.calibration.rejection_reasons, ())
+
+    def test_r_key_requests_a_session_reset(self) -> None:
+        with (
+            patch("magicians_eraser.camera_session_cli.cv2.namedWindow"),
+            patch(
+                "magicians_eraser.camera_session_cli.cv2.waitKey",
+                return_value=ord("r"),
+            ),
+        ):
+            display = OpenCVCameraSessionDisplay()
+            self.assertIs(display.poll(), CameraCommand.RESET_SESSION)
+
     def test_capture_accepts_a_stable_burst_and_freezes_the_clean_plate(self) -> None:
         calibration = CalibrationConfig(
             burst_size=3,
@@ -213,6 +356,35 @@ class _RepeatingSource:
         self.closed = True
 
 
+class _MutableSource:
+    capture_resolution = (1280, 720)
+    canonical_resolution = (1280, 720)
+    dropped_capture_frames = 0
+
+    def __init__(self, *, value: int) -> None:
+        self.value = value
+        self._frame_id = 0
+        self.closed = False
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket:
+        del timeout_seconds
+        frame = _frame(self._frame_id, self.value)
+        self._frame_id += 1
+        return frame
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _AlternatingSource(_MutableSource):
+    def __init__(self) -> None:
+        super().__init__(value=0)
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket:
+        self.value = 255 if self.value == 0 else 0
+        return super().read(timeout_seconds)
+
+
 class _IdentityProcessor:
     def process(self, frame: FramePacket) -> FramePacket:
         return frame
@@ -243,14 +415,23 @@ class _CalibrationDisplay:
         *,
         debug: bool,
     ) -> None:
-        self.views.append(diagnostics.calibration)
-        self.diagnostics.append(diagnostics)
-        self.rendered_frames.append(render_camera_frame(frame, diagnostics))
-        self.debug_states.append(debug)
+        self._record(frame, diagnostics, debug=debug)
         if diagnostics.calibration.phase is CalibrationPhase.CALIBRATED:
             self._terminal_phase = diagnostics.calibration.phase
         if self._quit_on_rejection and diagnostics.calibration.phase is CalibrationPhase.REJECTED:
             self._terminal_phase = diagnostics.calibration.phase
+
+    def _record(
+        self,
+        frame: ProcessedFrame,
+        diagnostics: DisplayDiagnostics,
+        *,
+        debug: bool,
+    ) -> None:
+        self.views.append(diagnostics.calibration)
+        self.diagnostics.append(diagnostics)
+        self.rendered_frames.append(render_camera_frame(frame, diagnostics))
+        self.debug_states.append(debug)
 
     def poll(self) -> CameraCommand:
         if not self._capture_requested:
@@ -265,6 +446,136 @@ class _CalibrationDisplay:
 
     def close(self) -> None:
         pass
+
+
+class _ResetAndRecaptureDisplay(_CalibrationDisplay):
+    def __init__(self, source: _MutableSource) -> None:
+        super().__init__()
+        self._source = source
+        self._stage = "capture-first"
+        self._remaining_values = [100, 200]
+        self.after_reset: list[DisplayDiagnostics] = []
+
+    def show(
+        self,
+        frame: ProcessedFrame,
+        diagnostics: DisplayDiagnostics,
+        *,
+        debug: bool,
+    ) -> None:
+        self._record(frame, diagnostics, debug=debug)
+        phase = diagnostics.calibration.phase
+        if self._stage == "wait-calibration" and phase is CalibrationPhase.CALIBRATED:
+            if not self._remaining_values:
+                self._stage = "quit"
+                return
+            self._source.value = self._remaining_values.pop(0)
+            self._stage = "reset"
+        elif self._stage == "wait-reset" and phase is CalibrationPhase.WAITING:
+            self.after_reset.append(diagnostics)
+            self._stage = "capture"
+
+    def poll(self) -> CameraCommand:
+        if self._stage == "capture-first":
+            self._stage = "wait-calibration"
+            return CameraCommand.CAPTURE_CLEAN_PLATE
+        if self._stage == "reset":
+            self._stage = "wait-reset"
+            return CameraCommand.RESET_SESSION
+        if self._stage == "capture":
+            self._stage = "wait-calibration"
+            return CameraCommand.CAPTURE_CLEAN_PLATE
+        if self._stage == "quit":
+            return CameraCommand.QUIT
+        return CameraCommand.CONTINUE
+
+
+class _ResetDuringValidationDisplay(_CalibrationDisplay):
+    def __init__(
+        self,
+        source: _MutableSource,
+        validation_started: threading.Event,
+        release_validation: threading.Event,
+    ) -> None:
+        super().__init__()
+        self._source = source
+        self._validation_started = validation_started
+        self._release_validation = release_validation
+        self._stage = "capture-first"
+
+    def show(
+        self,
+        frame: ProcessedFrame,
+        diagnostics: DisplayDiagnostics,
+        *,
+        debug: bool,
+    ) -> None:
+        self._record(frame, diagnostics, debug=debug)
+        phase = diagnostics.calibration.phase
+        if (
+            self._stage == "wait-validation"
+            and phase is CalibrationPhase.VALIDATING
+            and self._validation_started.is_set()
+        ):
+            self._stage = "reset"
+        elif self._stage == "wait-reset" and phase is CalibrationPhase.WAITING:
+            self._source.value = 200
+            self._stage = "capture-second"
+        elif self._stage == "wait-second-validation" and phase is CalibrationPhase.VALIDATING:
+            self._release_validation.set()
+            self._stage = "wait-second"
+        elif self._stage == "wait-second" and phase is CalibrationPhase.CALIBRATED:
+            self._stage = "quit"
+
+    def poll(self) -> CameraCommand:
+        if self._stage == "capture-first":
+            self._stage = "wait-validation"
+            return CameraCommand.CAPTURE_CLEAN_PLATE
+        if self._stage == "reset":
+            self._stage = "wait-reset"
+            return CameraCommand.RESET_SESSION
+        if self._stage == "capture-second":
+            self._stage = "wait-second-validation"
+            return CameraCommand.CAPTURE_CLEAN_PLATE
+        if self._stage == "quit":
+            return CameraCommand.QUIT
+        return CameraCommand.CONTINUE
+
+
+class _ResetAtPhaseDisplay(_CalibrationDisplay):
+    def __init__(self, target_phase: CalibrationPhase) -> None:
+        super().__init__()
+        self._target_phase = target_phase
+        self._stage = "reset" if target_phase is CalibrationPhase.WAITING else "capture"
+        self.after_reset: DisplayDiagnostics | None = None
+
+    def show(
+        self,
+        frame: ProcessedFrame,
+        diagnostics: DisplayDiagnostics,
+        *,
+        debug: bool,
+    ) -> None:
+        self._record(frame, diagnostics, debug=debug)
+        if self._stage == "wait-target" and diagnostics.calibration.phase is self._target_phase:
+            self._stage = "reset"
+        elif (
+            self._stage == "wait-reset"
+            and diagnostics.calibration.phase is CalibrationPhase.WAITING
+        ):
+            self.after_reset = diagnostics
+            self._stage = "quit"
+
+    def poll(self) -> CameraCommand:
+        if self._stage == "capture":
+            self._stage = "wait-target"
+            return CameraCommand.CAPTURE_CLEAN_PLATE
+        if self._stage == "reset":
+            self._stage = "wait-reset"
+            return CameraCommand.RESET_SESSION
+        if self._stage == "quit":
+            return CameraCommand.QUIT
+        return CameraCommand.CONTINUE
 
 
 class _ResponsiveCalibrationDisplay(_CalibrationDisplay):
@@ -300,10 +611,7 @@ class _ExpiringConfirmationDisplay(_CalibrationDisplay):
         *,
         debug: bool,
     ) -> None:
-        self.views.append(diagnostics.calibration)
-        self.diagnostics.append(diagnostics)
-        self.rendered_frames.append(render_camera_frame(frame, diagnostics))
-        self.debug_states.append(debug)
+        self._record(frame, diagnostics, debug=debug)
         if (
             calibration_presentation_message(diagnostics) == "Calibrated"
             and not self._saw_confirmation
@@ -332,6 +640,40 @@ class _GatedValidator(CleanPlateValidator):
         self._started.set()
         self._release.wait(timeout=1.0)
         return super().validate(frames)
+
+
+class _ValidationConcurrencyProbe(CleanPlateValidator):
+    def __init__(
+        self,
+        configuration: CalibrationConfig,
+        started: threading.Event,
+        release: threading.Event,
+    ) -> None:
+        super().__init__(configuration)
+        self._started = started
+        self._release = release
+        self._calls = 0
+        self._active_validations = 0
+        self.maximum_concurrent_validations = 0
+        self._lock = threading.Lock()
+
+    def validate(self, frames: tuple[NDArray[np.uint8], ...]) -> CleanPlateValidationResult:
+        with self._lock:
+            self._calls += 1
+            call = self._calls
+            self._active_validations += 1
+            self.maximum_concurrent_validations = max(
+                self.maximum_concurrent_validations,
+                self._active_validations,
+            )
+        if call == 1:
+            self._started.set()
+        try:
+            self._release.wait(timeout=1.0)
+            return super().validate(frames)
+        finally:
+            with self._lock:
+                self._active_validations -= 1
 
 
 class _ManualClock:

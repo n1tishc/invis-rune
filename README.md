@@ -7,7 +7,8 @@ Clean Plate renderer at 720p while retaining the earlier live M2 tracker bakeoff
 blocked engineering evidence: neither supported temporal backend reached the required
 15 displayed FPS on the tested M2. Ticket 04 adds the bounded, mirrored live-camera
 foundation used by the remaining interaction slices. Ticket 05 adds explicit,
-motion-validated Clean Plate calibration before Target interaction can begin.
+motion-validated Clean Plate calibration before Target interaction can begin. Ticket
+06 adds explicit Reset and reliable recalibration after the Calibrated Scene changes.
 
 ## Prepare the pinned environment
 
@@ -78,7 +79,9 @@ Press `d` to toggle Debug Mode, which shows the effective configuration, capture
 display dimensions, frame timing, end-to-end timing, dropped-frame counters,
 calibration measurements, and any rejection reasons. Press `q` to quit cleanly. The
 accepted Clean Plate is a frozen per-pixel median of the burst; subsequent live
-frames never update it silently.
+frames never update it silently. If the camera, lighting, or scene changes, press `r`
+to discard the obsolete plate and return to calibration. Target interaction remains
+blocked until you explicitly press `c` and a new burst is accepted.
 
 Capture and background processing use independent capacity-one latest-value
 handoffs. If downstream work falls behind, stale frames are replaced and counted

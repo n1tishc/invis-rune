@@ -39,7 +39,7 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
 
 
 class OpenCVCameraSessionDisplay:
-    WINDOW_NAME = "Magician's Eraser | d: debug | q: quit"
+    WINDOW_NAME = "Magician's Eraser | c: capture | r: reset | d: debug | q: quit"
 
     def __init__(self) -> None:
         if threading.current_thread() is not threading.main_thread():
@@ -129,6 +129,8 @@ class OpenCVCameraSessionDisplay:
             return CameraCommand.TOGGLE_DEBUG
         if key == ord("c"):
             return CameraCommand.CAPTURE_CLEAN_PLATE
+        if key == ord("r"):
+            return CameraCommand.RESET_SESSION
         return CameraCommand.CONTINUE
 
     def close(self) -> None:
