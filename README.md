@@ -19,7 +19,9 @@ crossing the Vanish without filling the gaps between fingers. Ticket 13 lets eit
 hand Reveal the sole vanished Target with a deliberate open-palm side-to-side wave.
 Ticket 14 ends the illusion safely when tracking becomes untrustworthy. Ticket 16 adds
 explicitly opted-in, private development fixture recording; it does not enable
-recording during ordinary camera use.
+recording during ordinary camera use. Ticket 17 replays those raw, private fixtures
+through the same camera-session coordinator with scripted interaction and temporal
+results, retaining no imagery unless the existing explicit recorder is enabled.
 
 ## Prepare the pinned environment
 
