@@ -224,6 +224,24 @@ class OpenCVCameraSessionDisplay:
                 f"hands={_mask_pixels(vanish.hand_protection_mask)} "
                 f"vanish={_mask_pixels(vanish.protected_vanish_mask)}"
             )
+            reveal = vanish.configuration.reveal
+            lines.append(
+                "reveal "
+                f"duration={reveal.reveal_duration_ms:.0f} ms "
+                f"cooldown={vanish.reveal_cooldown_remaining_ms:.0f}/"
+                f"{reveal.post_vanish_cooldown_ms:.0f} ms "
+                f"amplitude>={reveal.minimum_side_to_side_amplitude_px:.0f} px "
+                f"reversals>={reveal.required_direction_reversals}"
+            )
+            for evidence in vanish.reveal_evidence:
+                lines.append(
+                    "reveal evidence "
+                    f"hand={evidence.hand_id} open={evidence.open_palm} "
+                    f"separated={evidence.separated_from_target} "
+                    f"amplitude={evidence.side_to_side_amplitude_px:.0f} px "
+                    f"reversals={evidence.direction_reversals} "
+                    f"cooldown={evidence.cooldown_remaining_ms:.0f} ms"
+                )
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,

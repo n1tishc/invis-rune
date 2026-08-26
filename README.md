@@ -15,7 +15,8 @@ Ticket 08 adds a validated, single-owner Controlling Hand Lasso interaction. Tic
 pixel-accurate Target mask. Ticket 10 assigns that accepted physical Target one
 identity and begins temporal tracking from its validated pixels. Ticket 11 dissolves
 that moving Target into the frozen Clean Plate. Ticket 12 preserves visible hands
-crossing the Vanish without filling the gaps between fingers.
+crossing the Vanish without filling the gaps between fingers. Ticket 13 lets either
+hand Reveal the sole vanished Target with a deliberate open-palm side-to-side wave.
 
 ## Prepare the pinned environment
 
@@ -154,6 +155,16 @@ whole-hand convex hull. The remaining gaps between fingers therefore stay replac
 the Clean Plate, and the application makes no claim to synthesize fingers or body
 parts physically hidden behind the Target. Debug Mode separately outlines the tracked
 Target, hand-protection, and final protected-Vanish masks.
+
+Ticket 13 enables Reveal only after the Target has finished Vanishing and a short
+post-Vanish cooldown has elapsed. Wave either open palm side-to-side away from the
+Target; the gesture requires a configured horizontal amplitude and direction reversals,
+so ordinary handling, pinching, an overlapping hand, and a stationary open palm do not
+trigger it. The Target returns at its currently tracked position through a deterministic
+250 ms transition, then its identity and temporal tracking state are cleared for a new
+Lasso. Presentation Mode shows only the `Revealing…` transition. Debug Mode adds the
+Vanish lifecycle plus per-hand open-palm, Target-separation, amplitude, reversal, and
+cooldown evidence.
 
 Capture and background processing use independent capacity-one latest-value
 handoffs. If downstream work falls behind, stale frames are replaced and counted

@@ -56,6 +56,7 @@ from magicians_eraser.temporal import FramePacket
 from magicians_eraser.trackers.edgetam import DEFAULT_CHECKPOINT, DEFAULT_CONFIG
 from magicians_eraser.vanish import (
     NullVanishCoordinator,
+    RevealCompleted,
     VanishConfig,
     VanishCoordinator,
     VanishCoordinatorProtocol,
@@ -393,6 +394,7 @@ class CameraSession:
         last_lasso_observation_frame_id: int | None = None
         handled_lasso_event_count = 0
         handled_acquisition_event_count = 0
+        handled_vanish_event_count = 0
         last_presented_tracking_result: tuple[int, int] | None = None
         pending_acquisition_frames: dict[int, FramePacket] = {}
         metrics = _SessionMetrics()
@@ -538,6 +540,11 @@ class CameraSession:
                     )
                 elif self._vanish.view.requires_tracked_frame:
                     continue
+                reveal_completed = any(
+                    isinstance(event, RevealCompleted)
+                    for event in self._vanish.events[handled_vanish_event_count:]
+                )
+                handled_vanish_event_count = len(self._vanish.events)
                 diagnostics = metrics.diagnostics(
                     processed=outcome,
                     presented_at_ns=presented_at_ns,
@@ -554,6 +561,12 @@ class CameraSession:
                 )
                 self._display.show(outcome, diagnostics, debug=debug)
                 displayed_frames += 1
+                if reveal_completed:
+                    self._target_acquisition.reset()
+                    self._target_tracking.reset()
+                    self._vanish.reset()
+                    pending_acquisition_frames.clear()
+                    last_presented_tracking_result = None
         finally:
             processing_input.close()
             self._source.close()

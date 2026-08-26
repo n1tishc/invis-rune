@@ -11,6 +11,12 @@ from magicians_eraser.calibration import CleanPlate
 from magicians_eraser.compositor import CleanPlateCompositor, CompositorConfig
 from magicians_eraser.hand_observation import HandObservation
 from magicians_eraser.hand_protection import HandProtectionConfig, conservative_hand_protection
+from magicians_eraser.reveal import (
+    RevealGestureConfig,
+    RevealGestureEvidence,
+    RevealGestureRecognizer,
+    RevealGestureRequest,
+)
 from magicians_eraser.target_tracking import TargetTrackingPhase, TargetTrackingView
 from magicians_eraser.temporal import FramePacket, TargetId, is_result_for_frame
 
@@ -19,6 +25,8 @@ class VanishPhase(Enum):
     IDLE = "idle"
     DISSOLVING = "dissolving"
     VANISHED = "vanished"
+    REVEALING = "revealing"
+    REVEALED = "revealed"
 
 
 @dataclass(frozen=True)
@@ -26,6 +34,7 @@ class VanishConfig:
     dissolve_duration_ms: float = 250.0
     compositor: CompositorConfig = CompositorConfig()
     hand_protection: HandProtectionConfig = HandProtectionConfig()
+    reveal: RevealGestureConfig = RevealGestureConfig()
 
     def __post_init__(self) -> None:
         if self.dissolve_duration_ms <= 0:
@@ -44,7 +53,13 @@ class VanishCompleted:
     completed_at_ns: int
 
 
-VanishEvent = VanishStarted | VanishCompleted
+@dataclass(frozen=True)
+class RevealCompleted:
+    target_id: TargetId
+    completed_at_ns: int
+
+
+VanishEvent = VanishStarted | VanishCompleted | RevealGestureRequest | RevealCompleted
 
 
 @dataclass(frozen=True)
@@ -60,6 +75,9 @@ class VanishView:
     composed_mask: NDArray[np.bool_] | None
     hand_protection_mask: NDArray[np.bool_] | None
     protected_vanish_mask: NDArray[np.bool_] | None
+    reveal_progress: float
+    reveal_cooldown_remaining_ms: float
+    reveal_evidence: tuple[RevealGestureEvidence, ...]
 
     @property
     def presentation_message(self) -> str | None:
@@ -67,6 +85,10 @@ class VanishView:
             return "Vanishing…"
         if self.phase is VanishPhase.VANISHED:
             return "Target vanished"
+        if self.phase is VanishPhase.REVEALING:
+            return "Revealing…"
+        if self.phase is VanishPhase.REVEALED:
+            return "Target revealed"
         return None
 
     @property
@@ -143,6 +165,10 @@ class VanishCoordinator:
         self._compositor: CleanPlateCompositor | None = None
         self._started_at_ns: int | None = None
         self._completed = False
+        self._vanished_at_ns: int | None = None
+        self._reveal_started_at_ns: int | None = None
+        self._reveal_completed = False
+        self._reveal = RevealGestureRecognizer(configuration.reveal)
 
     @property
     def view(self) -> VanishView:
@@ -188,6 +214,9 @@ class VanishCoordinator:
                 composed_mask=None,
                 hand_protection_mask=None,
                 protected_vanish_mask=None,
+                reveal_progress=0.0,
+                reveal_cooldown_remaining_ms=0.0,
+                reveal_evidence=(),
             )
             self._events.append(VanishStarted(tracking.target_id, presented_at_ns))
         if tracking.target_id != self._view.target_id:
@@ -199,10 +228,13 @@ class VanishCoordinator:
         assert started_at_ns is not None
         composition = compositor.compose(frame.bgr, result.mask)
         height, width = frame.bgr.shape[:2]
-        protection = conservative_hand_protection(
+        current_hand_observation = (
             hand_observation
             if hand_observation is not None and hand_observation.is_for_frame(frame)
-            else None,
+            else None
+        )
+        protection = conservative_hand_protection(
+            current_hand_observation,
             (height, width),
             self._configuration.hand_protection,
         )
@@ -216,19 +248,66 @@ class VanishCoordinator:
             composition.composed_mask,
             protection.alpha,
         )
-        progress = min(
-            1.0,
-            max(0.0, (presented_at_ns - started_at_ns) / _duration_ns(self._configuration)),
-        )
-        phase = VanishPhase.VANISHED if progress == 1.0 else VanishPhase.DISSOLVING
+        if self._view.phase in (VanishPhase.REVEALING, VanishPhase.REVEALED):
+            dissolve_progress = 1.0
+            phase = self._view.phase
+        else:
+            dissolve_progress = min(
+                1.0,
+                max(
+                    0.0,
+                    (presented_at_ns - started_at_ns) / _duration_ns(self._configuration),
+                ),
+            )
+            phase = VanishPhase.VANISHED if dissolve_progress == 1.0 else VanishPhase.DISSOLVING
         if phase is VanishPhase.VANISHED and not self._completed:
             self._events.append(VanishCompleted(tracking.target_id, presented_at_ns))
             self._completed = True
+            self._vanished_at_ns = presented_at_ns
+        reveal_progress = 0.0
+        reveal_cooldown_remaining_ms = 0.0
+        if phase is VanishPhase.VANISHED:
+            vanished_at_ns = self._vanished_at_ns
+            assert vanished_at_ns is not None
+            reveal_cooldown_remaining_ms = self._reveal.cooldown_remaining_ms(
+                vanished_at_ns=vanished_at_ns,
+                observed_at_ns=presented_at_ns,
+            )
+            request = self._reveal.observe(
+                current_hand_observation,
+                target_id=tracking.target_id,
+                target_mask=result.mask,
+                vanished_at_ns=vanished_at_ns,
+                observed_at_ns=presented_at_ns,
+            )
+            if request is not None:
+                self._events.append(request)
+                self._reveal_started_at_ns = presented_at_ns
+                phase = VanishPhase.REVEALING
+        if phase in (VanishPhase.REVEALING, VanishPhase.REVEALED):
+            reveal_started_at_ns = self._reveal_started_at_ns
+            assert reveal_started_at_ns is not None
+            reveal_progress = min(
+                1.0,
+                max(
+                    0.0,
+                    (presented_at_ns - reveal_started_at_ns)
+                    / _reveal_duration_ns(self._configuration),
+                ),
+            )
+            if reveal_progress == 1.0:
+                phase = VanishPhase.REVEALED
+                if not self._reveal_completed:
+                    self._events.append(RevealCompleted(tracking.target_id, presented_at_ns))
+                    self._reveal_completed = True
+            pixels = _dissolve(protected, frame.bgr, reveal_progress)
+        else:
+            pixels = _dissolve(frame.bgr, protected, dissolve_progress)
         self._view = VanishView(
             phase=phase,
             configuration=self._configuration,
             target_id=tracking.target_id,
-            dissolve_progress=progress,
+            dissolve_progress=dissolve_progress,
             raw_mask=composition.raw_mask,
             validated_mask=composition.validated_mask,
             expanded_mask=composition.expanded_mask,
@@ -236,12 +315,15 @@ class VanishCoordinator:
             composed_mask=composition.composed_mask,
             hand_protection_mask=protection.mask,
             protected_vanish_mask=protected_vanish_mask,
+            reveal_progress=reveal_progress,
+            reveal_cooldown_remaining_ms=reveal_cooldown_remaining_ms,
+            reveal_evidence=self._reveal.evidence,
         )
         return VanishRender(
             frame=FramePacket(
                 frame.frame_id,
                 frame.captured_at_ns,
-                _dissolve(frame.bgr, protected, progress),
+                pixels,
             ),
             view=self._view,
         )
@@ -252,6 +334,10 @@ class VanishCoordinator:
         self._compositor = None
         self._started_at_ns = None
         self._completed = False
+        self._vanished_at_ns = None
+        self._reveal_started_at_ns = None
+        self._reveal_completed = False
+        self._reveal.reset()
         self._view = _idle_view(self._configuration)
 
     def close(self) -> None:
@@ -271,11 +357,18 @@ def _idle_view(configuration: VanishConfig) -> VanishView:
         composed_mask=None,
         hand_protection_mask=None,
         protected_vanish_mask=None,
+        reveal_progress=0.0,
+        reveal_cooldown_remaining_ms=0.0,
+        reveal_evidence=(),
     )
 
 
 def _duration_ns(configuration: VanishConfig) -> float:
     return configuration.dissolve_duration_ms * 1_000_000
+
+
+def _reveal_duration_ns(configuration: VanishConfig) -> float:
+    return configuration.reveal.reveal_duration_ms * 1_000_000
 
 
 def _dissolve(

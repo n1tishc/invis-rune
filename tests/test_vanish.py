@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Callable
 
 import numpy as np
 
@@ -13,6 +14,7 @@ from magicians_eraser.hand_observation import (
     NormalizedLandmark,
     ObservedHand,
 )
+from magicians_eraser.reveal import RevealGestureConfig, RevealGestureRequest
 from magicians_eraser.target_tracking import (
     TargetTrackingConfig,
     TargetTrackingPhase,
@@ -23,6 +25,151 @@ from magicians_eraser.vanish import VanishConfig, VanishCoordinator, VanishPhase
 
 
 class VanishCoordinatorTests(unittest.TestCase):
+    def test_replay_ignores_target_translation_without_a_reveal_gesture(self) -> None:
+        coordinator, clean_plate, _target_mask = _vanished_coordinator()
+        for frame_id, left in enumerate((650, 750, 850), start=2):
+            translated_mask = _rectangle_mask(300, left, 100, 120)
+            frame = _target_frame(frame_id, translated_mask)
+            coordinator.render(
+                frame,
+                _tracking(frame, translated_mask),
+                clean_plate,
+                presented_at_ns=frame_id * 10_000_000,
+            )
+
+        self.assertEqual(_reveal_requests(coordinator), [])
+        self.assertIs(coordinator.view.phase, VanishPhase.VANISHED)
+
+    def test_replay_ignores_ordinary_target_handling_and_a_still_open_palm(self) -> None:
+        cases: tuple[tuple[str, Callable[[int], ObservedHand]], ...] = (
+            ("still open palm", lambda _index: _wave_hand(0.10)),
+            ("pinching", lambda index: _wave_hand(0.10 + index * 0.14, pinching=True)),
+            ("overlapping Target", lambda index: _wave_hand(0.45 + index * 0.01, y=0.48)),
+        )
+        for name, hand_at in cases:
+            with self.subTest(name=name):
+                coordinator, clean_plate, target_mask = _vanished_coordinator()
+                for frame_id in range(2, 8):
+                    frame = _target_frame(frame_id, target_mask)
+                    coordinator.render(
+                        frame,
+                        _tracking(frame, target_mask),
+                        clean_plate,
+                        presented_at_ns=frame_id * 10_000_000,
+                        hand_observation=_observation_for(frame, hand_at(frame_id - 2)),
+                    )
+
+                self.assertEqual(
+                    _reveal_requests(coordinator),
+                    [],
+                )
+
+    def test_replay_allows_either_hand_to_request_reveal(self) -> None:
+        for hand_id in (1, 2):
+            with self.subTest(hand_id=hand_id):
+                coordinator, clean_plate, target_mask = _vanished_coordinator()
+                for frame_id, x in enumerate((0.10, 0.45, 0.80, 0.45, 0.10, 0.45), start=2):
+                    frame = _target_frame(frame_id, target_mask)
+                    coordinator.render(
+                        frame,
+                        _tracking(frame, target_mask),
+                        clean_plate,
+                        presented_at_ns=frame_id * 10_000_000,
+                        hand_observation=_observation_for(frame, _wave_hand(x, hand_id=hand_id)),
+                    )
+
+                requests = _reveal_requests(coordinator)
+                self.assertEqual([request.hand_id for request in requests], [HandIdentity(hand_id)])
+
+    def test_replay_ignores_a_complete_wave_during_the_post_vanish_cooldown(self) -> None:
+        coordinator, clean_plate, target_mask = _vanished_coordinator(cooldown_ms=100)
+        for frame_id, x in enumerate((0.10, 0.45, 0.80, 0.45, 0.10, 0.45), start=2):
+            frame = _target_frame(frame_id, target_mask)
+            rendered = coordinator.render(
+                frame,
+                _tracking(frame, target_mask),
+                clean_plate,
+                presented_at_ns=frame_id * 10_000_000,
+                hand_observation=_observation_for(frame, _wave_hand(x)),
+            )
+
+        assert rendered is not None
+        self.assertEqual(rendered.view.phase, VanishPhase.VANISHED)
+        self.assertEqual(
+            _reveal_requests(coordinator),
+            [],
+        )
+        self.assertTrue(rendered.view.reveal_evidence[0].cooldown_remaining_ms > 0)
+
+    def test_replay_reveals_the_vanished_target_after_an_open_palm_wave(self) -> None:
+        initial_mask = _rectangle_mask(300, 500, 100, 120)
+        target_mask = _rectangle_mask(400, 700, 100, 120)
+        clean_plate = CleanPlate(
+            np.full(CANONICAL_FRAME_SHAPE, 20, dtype=np.uint8),
+            CalibrationMeasurements(0.0, 100.0, 0.0),
+        )
+        coordinator = VanishCoordinator(
+            VanishConfig(
+                dissolve_duration_ms=1,
+                compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                reveal=RevealGestureConfig(
+                    post_vanish_cooldown_ms=5,
+                    minimum_side_to_side_amplitude_px=200,
+                    minimum_direction_delta_px=40,
+                    required_direction_reversals=2,
+                ),
+            )
+        )
+
+        for frame_id in range(2):
+            frame = _target_frame(frame_id, initial_mask)
+            coordinator.render(
+                frame,
+                _tracking(frame, initial_mask),
+                clean_plate,
+                presented_at_ns=frame_id * 1_000_000,
+            )
+        for frame_id, x in enumerate((0.10, 0.45, 0.80, 0.45, 0.10, 0.45), start=2):
+            frame = _target_frame(frame_id, target_mask)
+            rendered = coordinator.render(
+                frame,
+                _tracking(frame, target_mask),
+                clean_plate,
+                presented_at_ns=frame_id * 10_000_000,
+                hand_observation=_observation_for(frame, _wave_hand(x)),
+            )
+
+        assert rendered is not None
+        self.assertEqual(rendered.view.phase, VanishPhase.REVEALING)
+        self.assertEqual(rendered.view.reveal_progress, 0.0)
+        self.assertTrue(np.all(rendered.frame.bgr[target_mask] == 20))
+        requests = _reveal_requests(coordinator)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].target_id, "target-1")
+
+        halfway_frame = _target_frame(8, target_mask)
+        halfway = coordinator.render(
+            halfway_frame,
+            _tracking(halfway_frame, target_mask),
+            clean_plate,
+            presented_at_ns=195_000_000,
+        )
+        finished_frame = _target_frame(9, target_mask)
+        finished = coordinator.render(
+            finished_frame,
+            _tracking(finished_frame, target_mask),
+            clean_plate,
+            presented_at_ns=320_000_000,
+        )
+
+        assert halfway is not None
+        assert finished is not None
+        self.assertEqual(halfway.view.reveal_progress, 0.5)
+        self.assertTrue(np.all(halfway.frame.bgr[target_mask] == 110))
+        self.assertEqual(finished.view.phase, VanishPhase.REVEALED)
+        self.assertTrue(np.all(finished.frame.bgr[target_mask] == 200))
+        self.assertTrue(np.all(finished.frame.bgr[initial_mask] == 20))
+
     def test_replays_a_moving_target_through_a_deterministic_dissolve(self) -> None:
         clean_plate_pixels = np.full(CANONICAL_FRAME_SHAPE, 20, dtype=np.uint8)
         clean_plate = CleanPlate(
@@ -229,12 +376,76 @@ def _vanish(
     return rendered
 
 
+def _vanished_coordinator(
+    *,
+    cooldown_ms: float = 5,
+) -> tuple[VanishCoordinator, CleanPlate, np.ndarray[tuple[int, ...], np.dtype[np.bool_]]]:
+    target_mask = _rectangle_mask(300, 500, 100, 120)
+    clean_plate = CleanPlate(
+        np.full(CANONICAL_FRAME_SHAPE, 20, dtype=np.uint8),
+        CalibrationMeasurements(0.0, 100.0, 0.0),
+    )
+    coordinator = VanishCoordinator(
+        VanishConfig(
+            dissolve_duration_ms=1,
+            compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+            reveal=RevealGestureConfig(
+                post_vanish_cooldown_ms=cooldown_ms,
+                minimum_side_to_side_amplitude_px=200,
+                minimum_direction_delta_px=40,
+                required_direction_reversals=2,
+            ),
+        )
+    )
+    for frame_id in range(2):
+        frame = _target_frame(frame_id, target_mask)
+        coordinator.render(
+            frame,
+            _tracking(frame, target_mask),
+            clean_plate,
+            presented_at_ns=frame_id * 1_000_000,
+        )
+    return coordinator, clean_plate, target_mask
+
+
+def _reveal_requests(coordinator: VanishCoordinator) -> list[RevealGestureRequest]:
+    return [event for event in coordinator.events if isinstance(event, RevealGestureRequest)]
+
+
 def _observation(*hands: ObservedHand) -> HandObservation:
     return HandObservation(
         source_frame_id=0,
         source_captured_at_ns=1_000_000_000,
         observed_at_ns=1_000_000_001,
         hands=hands,
+    )
+
+
+def _observation_for(frame: FramePacket, *hands: ObservedHand) -> HandObservation:
+    return HandObservation(
+        source_frame_id=frame.frame_id,
+        source_captured_at_ns=frame.captured_at_ns,
+        observed_at_ns=frame.captured_at_ns + 1,
+        hands=hands,
+    )
+
+
+def _wave_hand(
+    x: float,
+    *,
+    hand_id: int = 1,
+    y: float = 0.10,
+    pinching: bool = False,
+) -> ObservedHand:
+    landmarks = tuple(NormalizedLandmark(x, y, 0.0) for _ in range(21))
+    return ObservedHand(
+        hand_id=HandIdentity(hand_id),
+        handedness=Handedness.LEFT,
+        handedness_score=0.99,
+        landmarks=landmarks,
+        pinch_ratio=0.8,
+        pinching=pinching,
+        open_palm=True,
     )
 
 

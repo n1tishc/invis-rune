@@ -18,8 +18,10 @@ from magicians_eraser.camera_session import (
 from magicians_eraser.camera_session_cli import OpenCVCameraSessionDisplay, render_camera_frame
 from magicians_eraser.compositor import CompositorConfig
 from magicians_eraser.hand_observation import (
+    Handedness,
     HandIdentity,
     HandObservation,
+    NormalizedLandmark,
     ObservedHand,
 )
 from magicians_eraser.lasso import (
@@ -32,9 +34,11 @@ from magicians_eraser.lasso import (
     LassoRejectionReason,
     LassoStarted,
 )
+from magicians_eraser.reveal import RevealGestureConfig
 from magicians_eraser.target_acquisition import (
     MaskRejectionReason,
     TargetAcquisitionConfig,
+    TargetAcquisitionInput,
     TargetAcquisitionPhase,
     TargetMaskAccepted,
     TargetMaskAcquisition,
@@ -44,7 +48,10 @@ from magicians_eraser.target_tracking import (
     TargetInitialized,
     TargetTracked,
     TargetTracker,
+    TargetTrackingConfig,
+    TargetTrackingEvent,
     TargetTrackingPhase,
+    TargetTrackingView,
 )
 from magicians_eraser.temporal import (
     FramePacket,
@@ -52,11 +59,59 @@ from magicians_eraser.temporal import (
     MaskResult,
     TargetPrompt,
 )
-from magicians_eraser.vanish import VanishCompleted, VanishConfig, VanishPhase
+from magicians_eraser.vanish import (
+    RevealCompleted,
+    VanishCompleted,
+    VanishConfig,
+    VanishPhase,
+)
 from tests.lasso_support import observed_hand as _hand
 
 
 class LassoCoordinatorTests(unittest.TestCase):
+    def test_reveal_completion_clears_the_target_tracking_session_for_a_new_lasso(self) -> None:
+        target_mask = np.zeros((720, 1280), dtype=np.bool_)
+        target_mask[300:400, 500:620] = True
+        frames = tuple(_target_scene_frame(frame_id, target_mask) for frame_id in range(14))
+        tracking = _AlwaysTracking(target_mask)
+        display = _LassoDisplay(quit_after=12)
+        observer = _ScriptedHandObserver(
+            {
+                frame_id: (_open_wave_hand(x),)
+                for frame_id, x in enumerate((0.10, 0.45, 0.80, 0.45, 0.10, 0.45), start=2)
+            }
+        )
+
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                vanish=VanishConfig(
+                    dissolve_duration_ms=1,
+                    compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                    reveal=RevealGestureConfig(
+                        post_vanish_cooldown_ms=0,
+                        minimum_side_to_side_amplitude_px=200,
+                        minimum_direction_delta_px=40,
+                        required_direction_reversals=2,
+                    ),
+                ),
+            ),
+            source=_PacedSource(frames, display),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            clock=_SteppingClock(),
+            calibration=_ready_calibration(),
+            hand_observer=observer,
+            target_tracking=tracking,
+        ).run()
+
+        self.assertTrue(any(isinstance(event, RevealCompleted) for event in result.vanish_events))
+        self.assertTrue(
+            any(item.vanish.phase is VanishPhase.REVEALED for item in display.diagnostics)
+        )
+        self.assertEqual(tracking.reset_count, 1)
+        self.assertIs(tracking.view.phase, TargetTrackingPhase.IDLE)
+
     def test_pinch_cannot_start_a_lasso_before_the_session_is_ready(self) -> None:
         owner = HandIdentity(1)
         display = _LassoDisplay(quit_after=1)
@@ -621,6 +676,85 @@ def _target_scene_frame(
         captured_at_ns=1_000_000_000 + frame_id * 100_000_000,
         bgr=pixels,
     )
+
+
+def _open_wave_hand(x: float) -> ObservedHand:
+    landmarks = tuple(NormalizedLandmark(x, 0.10, 0.0) for _ in range(21))
+    return ObservedHand(
+        hand_id=HandIdentity(1),
+        handedness=Handedness.LEFT,
+        handedness_score=0.99,
+        landmarks=landmarks,
+        pinch_ratio=0.8,
+        pinching=False,
+        open_palm=True,
+    )
+
+
+class _AlwaysTracking:
+    def __init__(self, mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]]) -> None:
+        self._mask = mask
+        self._view = TargetTrackingView(
+            phase=TargetTrackingPhase.TRACKING,
+            configuration=TargetTrackingConfig(),
+            target_id="target-1",
+            result=None,
+            result_frame=None,
+            failure_reason=None,
+            dropped_frames=0,
+        )
+        self.reset_count = 0
+
+    @property
+    def view(self) -> TargetTrackingView:
+        return self._view
+
+    @property
+    def events(self) -> tuple[TargetTrackingEvent, ...]:
+        return ()
+
+    def initialize(self, acquisition: TargetAcquisitionInput) -> bool:
+        del acquisition
+        return False
+
+    def submit(self, frame: FramePacket) -> bool:
+        if self._view.phase is not TargetTrackingPhase.TRACKING:
+            return False
+        self._view = TargetTrackingView(
+            phase=TargetTrackingPhase.TRACKING,
+            configuration=self._view.configuration,
+            target_id="target-1",
+            result=MaskResult(
+                "target-1",
+                frame.frame_id,
+                frame.captured_at_ns,
+                self._mask,
+                0.9,
+                1.0,
+            ),
+            result_frame=frame,
+            failure_reason=None,
+            dropped_frames=0,
+        )
+        return True
+
+    def reset(self) -> None:
+        self.reset_count += 1
+        self._view = TargetTrackingView(
+            phase=TargetTrackingPhase.IDLE,
+            configuration=self._view.configuration,
+            target_id=None,
+            result=None,
+            result_frame=None,
+            failure_reason=None,
+            dropped_frames=0,
+        )
+
+    def raise_if_failed(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
 
 
 class _SteppingClock:
