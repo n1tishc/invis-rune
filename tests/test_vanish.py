@@ -21,7 +21,15 @@ from magicians_eraser.target_tracking import (
     TargetTrackingView,
 )
 from magicians_eraser.temporal import FramePacket, MaskResult
-from magicians_eraser.vanish import VanishConfig, VanishCoordinator, VanishPhase, VanishRender
+from magicians_eraser.vanish import (
+    TrackingLossConfig,
+    TrackingLossReason,
+    TrackingLost,
+    VanishConfig,
+    VanishCoordinator,
+    VanishPhase,
+    VanishRender,
+)
 
 
 class VanishCoordinatorTests(unittest.TestCase):
@@ -39,6 +47,202 @@ class VanishCoordinatorTests(unittest.TestCase):
 
         self.assertEqual(_reveal_requests(coordinator), [])
         self.assertIs(coordinator.view.phase, VanishPhase.VANISHED)
+
+    def test_brief_occlusion_restores_raw_view_then_continues_the_same_vanish(
+        self,
+    ) -> None:
+        coordinator, clean_plate, target_mask = _vanished_coordinator()
+        occluded_frame = _target_frame(2, target_mask)
+        uncertain = coordinator.render(
+            occluded_frame,
+            _tracking(occluded_frame, np.zeros(target_mask.shape, dtype=np.bool_)),
+            clean_plate,
+            presented_at_ns=100_000_000,
+        )
+        recovered_frame = _target_frame(3, target_mask)
+        recovered = coordinator.render(
+            recovered_frame,
+            _tracking(recovered_frame, target_mask),
+            clean_plate,
+            presented_at_ns=400_000_000,
+        )
+
+        assert uncertain is not None
+        assert recovered is not None
+        self.assertTrue(np.all(uncertain.frame.bgr[target_mask] == 200))
+        self.assertIs(recovered.view.phase, VanishPhase.VANISHED)
+        self.assertTrue(np.all(recovered.frame.bgr[target_mask] == 20))
+
+    def test_prolonged_complete_occlusion_emits_tracking_loss_and_restores_raw_view(self) -> None:
+        coordinator, clean_plate, target_mask = _vanished_coordinator()
+        first_occluded = _target_frame(2, target_mask)
+        coordinator.render(
+            first_occluded,
+            _tracking(first_occluded, np.zeros(target_mask.shape, dtype=np.bool_)),
+            clean_plate,
+            presented_at_ns=100_000_000,
+        )
+        expired_frame = _target_frame(3, target_mask)
+        expired = coordinator.render(
+            expired_frame,
+            _tracking(expired_frame, np.zeros(target_mask.shape, dtype=np.bool_)),
+            clean_plate,
+            presented_at_ns=600_000_000,
+        )
+
+        assert expired is not None
+        self.assertIs(expired.view.phase, VanishPhase.TRACKING_LOST)
+        self.assertEqual(expired.view.presentation_message, "Tracking lost — lasso again")
+        self.assertTrue(np.all(expired.frame.bgr[target_mask] == 200))
+        losses = [event for event in coordinator.events if isinstance(event, TrackingLost)]
+        self.assertEqual([event.reason for event in losses], [TrackingLossReason.OCCLUSION_EXPIRED])
+
+    def test_unreliable_tracking_results_end_the_vanish_without_compositing_them(self) -> None:
+        normal_mask = _rectangle_mask(300, 500, 100, 120)
+        fragmented_mask = normal_mask.copy()
+        fragmented_mask[:, 550:570] = False
+        cases: tuple[
+            tuple[str, Callable[[FramePacket], TargetTrackingView], TrackingLossReason], ...
+        ] = (
+            (
+                "backend quality",
+                lambda frame: _tracking_with_score(frame, normal_mask, backend_score=0.0),
+                TrackingLossReason.BACKEND_QUALITY,
+            ),
+            (
+                "fragmentation",
+                lambda frame: _tracking(frame, fragmented_mask),
+                TrackingLossReason.FRAGMENTED_MASK,
+            ),
+            (
+                "implausible area",
+                lambda frame: _tracking(frame, _rectangle_mask(330, 530, 20, 24)),
+                TrackingLossReason.IMPLAUSIBLE_AREA,
+            ),
+            (
+                "implausible motion",
+                lambda frame: _tracking(frame, _rectangle_mask(600, 1_000, 100, 120)),
+                TrackingLossReason.IMPLAUSIBLE_MOTION,
+            ),
+            (
+                "similar Target confusion",
+                lambda frame: _tracking(frame, _rectangle_mask(300, 640, 100, 120)),
+                TrackingLossReason.IDENTITY_UNCERTAIN,
+            ),
+            (
+                "mismatched Target identity",
+                lambda frame: _tracking(frame, normal_mask, target_id="target-2"),
+                TrackingLossReason.IDENTITY_UNCERTAIN,
+            ),
+            (
+                "stale mask",
+                lambda frame: _tracking_with_frame_identity(
+                    frame,
+                    normal_mask,
+                    result_frame_id=1,
+                ),
+                TrackingLossReason.STALE_MASK,
+            ),
+        )
+        for name, create_tracking, expected_reason in cases:
+            with self.subTest(name=name):
+                coordinator, clean_plate, target_mask = _vanished_coordinator()
+                frame = _target_frame(2, target_mask)
+
+                rendered = coordinator.render(
+                    frame,
+                    create_tracking(frame),
+                    clean_plate,
+                    presented_at_ns=20_000_000,
+                )
+
+                assert rendered is not None
+                self.assertIs(rendered.view.phase, VanishPhase.TRACKING_LOST)
+                self.assertIs(rendered.view.tracking_loss_reason, expected_reason)
+                self.assertTrue(np.all(rendered.frame.bgr[target_mask] == 200))
+
+    def test_empty_mask_after_a_target_reaches_the_frame_edge_is_tracking_loss(self) -> None:
+        edge_mask = _rectangle_mask(300, 0, 100, 120)
+        clean_plate = CleanPlate(
+            np.full(CANONICAL_FRAME_SHAPE, 20, dtype=np.uint8),
+            CalibrationMeasurements(0.0, 100.0, 0.0),
+        )
+        coordinator = VanishCoordinator(
+            VanishConfig(
+                dissolve_duration_ms=1,
+                compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+            )
+        )
+        for frame_id in range(2):
+            frame = _target_frame(frame_id, edge_mask)
+            coordinator.render(
+                frame,
+                _tracking(frame, edge_mask),
+                clean_plate,
+                presented_at_ns=frame_id * 1_000_000,
+            )
+        exited_frame = _target_frame(2, edge_mask)
+        exited = coordinator.render(
+            exited_frame,
+            _tracking(exited_frame, np.zeros(edge_mask.shape, dtype=np.bool_)),
+            clean_plate,
+            presented_at_ns=2_000_000,
+        )
+
+        assert exited is not None
+        self.assertIs(exited.view.tracking_loss_reason, TrackingLossReason.FULL_FRAME_EXIT)
+        self.assertTrue(np.all(exited.frame.bgr[edge_mask] == 200))
+
+    def test_similar_target_confusion_after_ordinary_motion_ends_the_vanish(self) -> None:
+        coordinator, clean_plate, target_mask = _vanished_coordinator()
+        moved_mask = _rectangle_mask(300, 650, 100, 120)
+        moved_frame = _target_frame(2, moved_mask)
+        coordinator.render(
+            moved_frame,
+            _tracking(moved_frame, moved_mask),
+            clean_plate,
+            presented_at_ns=20_000_000,
+        )
+        similar_mask = _rectangle_mask(300, 510, 100, 120)
+        similar_frame = _target_frame(3, similar_mask)
+        confused = coordinator.render(
+            similar_frame,
+            _tracking(similar_frame, similar_mask),
+            clean_plate,
+            presented_at_ns=30_000_000,
+        )
+
+        assert confused is not None
+        self.assertIs(confused.view.phase, VanishPhase.TRACKING_LOST)
+        self.assertIs(confused.view.tracking_loss_reason, TrackingLossReason.IDENTITY_UNCERTAIN)
+        self.assertTrue(np.all(confused.frame.bgr[similar_mask] == 200))
+
+    def test_rejects_an_occlusion_grace_longer_than_half_a_second(self) -> None:
+        with self.assertRaises(ValueError):
+            TrackingLossConfig(occlusion_grace_ms=500.1)
+
+    def test_similar_target_during_occlusion_recovery_ends_the_vanish(self) -> None:
+        coordinator, clean_plate, target_mask = _vanished_coordinator()
+        occluded_frame = _target_frame(2, target_mask)
+        coordinator.render(
+            occluded_frame,
+            _tracking(occluded_frame, np.zeros(target_mask.shape, dtype=np.bool_)),
+            clean_plate,
+            presented_at_ns=100_000_000,
+        )
+        similar_mask = _rectangle_mask(300, 540, 100, 120)
+        similar_frame = _target_frame(3, similar_mask)
+        confused = coordinator.render(
+            similar_frame,
+            _tracking(similar_frame, similar_mask),
+            clean_plate,
+            presented_at_ns=200_000_000,
+        )
+
+        assert confused is not None
+        self.assertIs(confused.view.phase, VanishPhase.TRACKING_LOST)
+        self.assertIs(confused.view.tracking_loss_reason, TrackingLossReason.IDENTITY_UNCERTAIN)
+        self.assertTrue(np.all(confused.frame.bgr[similar_mask] == 200))
 
     def test_replay_ignores_ordinary_target_handling_and_a_still_open_palm(self) -> None:
         cases: tuple[tuple[str, Callable[[int], ObservedHand]], ...] = (
@@ -324,13 +528,15 @@ def _paint(
 def _tracking(
     frame: FramePacket,
     mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+    *,
+    target_id: str = "target-1",
 ) -> TargetTrackingView:
     return TargetTrackingView(
         phase=TargetTrackingPhase.TRACKING,
         configuration=TargetTrackingConfig(),
-        target_id="target-1",
+        target_id=target_id,
         result=MaskResult(
-            "target-1",
+            target_id,
             frame.frame_id,
             frame.captured_at_ns,
             mask,
@@ -340,6 +546,58 @@ def _tracking(
         result_frame=frame,
         failure_reason=None,
         dropped_frames=0,
+    )
+
+
+def _tracking_with_score(
+    frame: FramePacket,
+    mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+    *,
+    backend_score: float,
+) -> TargetTrackingView:
+    tracking = _tracking(frame, mask)
+    assert tracking.result is not None
+    return TargetTrackingView(
+        phase=tracking.phase,
+        configuration=tracking.configuration,
+        target_id=tracking.target_id,
+        result=MaskResult(
+            tracking.result.target_id,
+            tracking.result.frame_id,
+            tracking.result.captured_at_ns,
+            tracking.result.mask,
+            backend_score,
+            tracking.result.inference_ms,
+        ),
+        result_frame=tracking.result_frame,
+        failure_reason=tracking.failure_reason,
+        dropped_frames=tracking.dropped_frames,
+    )
+
+
+def _tracking_with_frame_identity(
+    frame: FramePacket,
+    mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+    *,
+    result_frame_id: int,
+) -> TargetTrackingView:
+    tracking = _tracking(frame, mask)
+    assert tracking.result is not None
+    return TargetTrackingView(
+        phase=tracking.phase,
+        configuration=tracking.configuration,
+        target_id=tracking.target_id,
+        result=MaskResult(
+            tracking.result.target_id,
+            result_frame_id,
+            tracking.result.captured_at_ns,
+            tracking.result.mask,
+            tracking.result.backend_score,
+            tracking.result.inference_ms,
+        ),
+        result_frame=tracking.result_frame,
+        failure_reason=tracking.failure_reason,
+        dropped_frames=tracking.dropped_frames,
     )
 
 

@@ -50,6 +50,7 @@ from magicians_eraser.target_tracking import (
     TargetTracker,
     TargetTrackingConfig,
     TargetTrackingEvent,
+    TargetTrackingFailureReason,
     TargetTrackingPhase,
     TargetTrackingView,
 )
@@ -61,6 +62,8 @@ from magicians_eraser.temporal import (
 )
 from magicians_eraser.vanish import (
     RevealCompleted,
+    TrackingLossConfig,
+    TrackingLost,
     VanishCompleted,
     VanishConfig,
     VanishPhase,
@@ -111,6 +114,87 @@ class LassoCoordinatorTests(unittest.TestCase):
         )
         self.assertEqual(tracking.reset_count, 1)
         self.assertIs(tracking.view.phase, TargetTrackingPhase.IDLE)
+
+    def test_tracking_loss_restores_raw_view_and_requires_a_fresh_lasso(self) -> None:
+        target_mask = np.zeros((720, 1280), dtype=np.bool_)
+        target_mask[300:400, 500:620] = True
+        frames = tuple(_target_scene_frame(frame_id, target_mask) for frame_id in range(8))
+        tracking = _AlwaysTracking(target_mask, empty_from_frame_id=2)
+        display = _LassoDisplay(quit_after=7)
+
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                vanish=VanishConfig(
+                    dissolve_duration_ms=1,
+                    compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                    tracking_loss=TrackingLossConfig(occlusion_grace_ms=0),
+                ),
+            ),
+            source=_PacedSource(frames, display),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            clock=_SteppingClock(),
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver({}),
+            target_tracking=tracking,
+        ).run()
+
+        lost_index = next(
+            index
+            for index, diagnostics in enumerate(display.diagnostics)
+            if diagnostics.vanish.phase is VanishPhase.TRACKING_LOST
+        )
+        self.assertTrue(any(isinstance(event, TrackingLost) for event in result.vanish_events))
+        self.assertEqual(
+            display.diagnostics[lost_index].vanish.presentation_message,
+            "Tracking lost — lasso again",
+        )
+        self.assertTrue(np.all(display.rendered_frames[lost_index][target_mask] == 200))
+        self.assertEqual(tracking.reset_count, 1)
+        self.assertIs(tracking.view.phase, TargetTrackingPhase.IDLE)
+        self.assertIs(display.diagnostics[lost_index].lasso.phase, LassoPhase.IDLE)
+        self.assertIs(
+            display.diagnostics[lost_index + 1].vanish.phase,
+            VanishPhase.TRACKING_LOST,
+        )
+
+    def test_stale_tracker_failure_ends_vanish_with_a_stale_mask_reason(self) -> None:
+        target_mask = np.zeros((720, 1280), dtype=np.bool_)
+        target_mask[300:400, 500:620] = True
+        frames = tuple(_target_scene_frame(frame_id, target_mask) for frame_id in range(8))
+        tracking = _AlwaysTracking(target_mask, reject_from_frame_id=2)
+        display = _LassoDisplay(quit_after=7)
+
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                vanish=VanishConfig(
+                    dissolve_duration_ms=1,
+                    compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                ),
+            ),
+            source=_PacedSource(frames, display),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            clock=_SteppingClock(),
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver({}),
+            target_tracking=tracking,
+        ).run()
+
+        self.assertTrue(
+            any(
+                isinstance(event, TrackingLost) and event.reason.value == "stale-mask"
+                for event in result.vanish_events
+            )
+        )
+        self.assertTrue(
+            any(
+                diagnostics.vanish.phase is VanishPhase.TRACKING_LOST
+                for diagnostics in display.diagnostics
+            )
+        )
 
     def test_pinch_cannot_start_a_lasso_before_the_session_is_ready(self) -> None:
         owner = HandIdentity(1)
@@ -692,8 +776,16 @@ def _open_wave_hand(x: float) -> ObservedHand:
 
 
 class _AlwaysTracking:
-    def __init__(self, mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]]) -> None:
+    def __init__(
+        self,
+        mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+        *,
+        empty_from_frame_id: int | None = None,
+        reject_from_frame_id: int | None = None,
+    ) -> None:
         self._mask = mask
+        self._empty_from_frame_id = empty_from_frame_id
+        self._reject_from_frame_id = reject_from_frame_id
         self._view = TargetTrackingView(
             phase=TargetTrackingPhase.TRACKING,
             configuration=TargetTrackingConfig(),
@@ -720,6 +812,20 @@ class _AlwaysTracking:
     def submit(self, frame: FramePacket) -> bool:
         if self._view.phase is not TargetTrackingPhase.TRACKING:
             return False
+        if self._reject_from_frame_id is not None and frame.frame_id >= self._reject_from_frame_id:
+            self._view = TargetTrackingView(
+                phase=TargetTrackingPhase.REJECTED,
+                configuration=self._view.configuration,
+                target_id=None,
+                result=None,
+                result_frame=None,
+                failure_reason=TargetTrackingFailureReason.STALE_RESULT,
+                dropped_frames=0,
+            )
+            return True
+        mask = self._mask
+        if self._empty_from_frame_id is not None and frame.frame_id >= self._empty_from_frame_id:
+            mask = np.zeros(self._mask.shape, dtype=np.bool_)
         self._view = TargetTrackingView(
             phase=TargetTrackingPhase.TRACKING,
             configuration=self._view.configuration,
@@ -728,7 +834,7 @@ class _AlwaysTracking:
                 "target-1",
                 frame.frame_id,
                 frame.captured_at_ns,
-                self._mask,
+                mask,
                 0.9,
                 1.0,
             ),

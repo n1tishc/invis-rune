@@ -224,6 +224,17 @@ class OpenCVCameraSessionDisplay:
                 f"hands={_mask_pixels(vanish.hand_protection_mask)} "
                 f"vanish={_mask_pixels(vanish.protected_vanish_mask)}"
             )
+            tracking_loss = vanish.configuration.tracking_loss
+            lines.append(
+                "tracking loss "
+                f"grace={vanish.occlusion_grace_remaining_ms:.0f}/"
+                f"{tracking_loss.occlusion_grace_ms:.0f} ms "
+                f"area={tracking_loss.minimum_area_ratio:.2f}-"
+                f"{tracking_loss.maximum_area_ratio:.2f} "
+                f"motion<={tracking_loss.maximum_centroid_shift_fraction:.2f}"
+            )
+            if vanish.tracking_loss_reason is not None:
+                lines.append(f"tracking lost: {vanish.tracking_loss_reason.value}")
             reveal = vanish.configuration.reveal
             lines.append(
                 "reveal "

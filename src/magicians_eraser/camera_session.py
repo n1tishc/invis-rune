@@ -57,6 +57,7 @@ from magicians_eraser.trackers.edgetam import DEFAULT_CHECKPOINT, DEFAULT_CONFIG
 from magicians_eraser.vanish import (
     NullVanishCoordinator,
     RevealCompleted,
+    TrackingLost,
     VanishConfig,
     VanishCoordinator,
     VanishCoordinatorProtocol,
@@ -455,6 +456,7 @@ class CameraSession:
                     if isinstance(event, LassoCompleted):
                         if self._target_acquisition.begin(event.candidate):
                             pending_acquisition_frames.clear()
+                            self._vanish.reset()
                 handled_lasso_event_count = len(lasso_events)
                 acquisition_events = self._target_acquisition.events
                 for acquisition_event in acquisition_events[handled_acquisition_event_count:]:
@@ -466,7 +468,6 @@ class CameraSession:
                     and self._target_acquisition.view.phase is TargetAcquisitionPhase.ACCEPTED
                 ):
                     self._target_acquisition.reset()
-                    self._vanish.reset()
                 if frame is not None:
                     pending_acquisition_frames[frame.frame_id] = frame
                 if self._target_acquisition.view.phase is TargetAcquisitionPhase.EVALUATING:
@@ -540,11 +541,12 @@ class CameraSession:
                     )
                 elif self._vanish.view.requires_tracked_frame:
                     continue
+                new_vanish_events = self._vanish.events[handled_vanish_event_count:]
                 reveal_completed = any(
-                    isinstance(event, RevealCompleted)
-                    for event in self._vanish.events[handled_vanish_event_count:]
+                    isinstance(event, RevealCompleted) for event in new_vanish_events
                 )
-                handled_vanish_event_count = len(self._vanish.events)
+                tracking_lost = any(isinstance(event, TrackingLost) for event in new_vanish_events)
+                handled_vanish_event_count += len(new_vanish_events)
                 diagnostics = metrics.diagnostics(
                     processed=outcome,
                     presented_at_ns=presented_at_ns,
@@ -565,6 +567,11 @@ class CameraSession:
                     self._target_acquisition.reset()
                     self._target_tracking.reset()
                     self._vanish.reset()
+                    pending_acquisition_frames.clear()
+                    last_presented_tracking_result = None
+                if tracking_lost:
+                    self._target_acquisition.reset()
+                    self._target_tracking.reset()
                     pending_acquisition_frames.clear()
                     last_presented_tracking_result = None
         finally:

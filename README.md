@@ -17,6 +17,7 @@ identity and begins temporal tracking from its validated pixels. Ticket 11 disso
 that moving Target into the frozen Clean Plate. Ticket 12 preserves visible hands
 crossing the Vanish without filling the gaps between fingers. Ticket 13 lets either
 hand Reveal the sole vanished Target with a deliberate open-palm side-to-side wave.
+Ticket 14 ends the illusion safely when tracking becomes untrustworthy.
 
 ## Prepare the pinned environment
 
@@ -165,6 +166,16 @@ trigger it. The Target returns at its currently tracked position through a deter
 Lasso. Presentation Mode shows only the `Revealing…` transition. Debug Mode adds the
 Vanish lifecycle plus per-hand open-palm, Target-separation, amplitude, reversal, and
 cooldown evidence.
+
+Ticket 14 never composites an uncertain Target region. An empty tracked mask presents
+the raw camera frame during a monotonic 500 ms occlusion grace window; a confident,
+frame-correlated result inside that window continues the same Target identity. Empty
+tracking after the grace window, an apparent full frame exit, stale or identity-mismatched
+results, poor backend quality, fragmented masks, or implausible area/motion changes end
+the Vanish immediately and restore the raw view. Presentation Mode then says
+`Tracking lost — lasso again`; the Target's temporal state is cleared, the Clean Plate
+is retained, and a later Vanish requires a new Lasso and validated acquisition. Debug
+Mode displays the remaining grace time and, when applicable, the Tracking Loss reason.
 
 Capture and background processing use independent capacity-one latest-value
 handoffs. If downstream work falls behind, stale frames are replaced and counted
