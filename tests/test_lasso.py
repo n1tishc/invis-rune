@@ -257,6 +257,28 @@ class LassoControllerTests(unittest.TestCase):
         self.assertAlmostEqual(sampled[-1].x, 0.26)
         self.assertAlmostEqual(sampled[-1].y, 0.24)
 
+    def test_validation_geometry_describes_the_emitted_resampled_polygon(self) -> None:
+        controller = LassoController(
+            LassoConfig(
+                sample_distance=0.5,
+                minimum_duration_ms=100.0,
+                minimum_path_length=0.2,
+                minimum_area=0.001,
+            ),
+            canonical_resolution=(100, 80),
+        )
+        _trace(
+            controller,
+            HandIdentity(1),
+            ((0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)),
+        )
+
+        geometry = controller.view.geometry
+        self.assertIsNotNone(geometry)
+        assert geometry is not None
+        self.assertAlmostEqual(geometry.area, 0.31)
+        self.assertAlmostEqual(geometry.path_length, 2.172865690108165)
+
 
 def _observation(
     frame_id: int,

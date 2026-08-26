@@ -154,7 +154,7 @@ class LassoController:
         self._controlling_hand: HandIdentity | None = None
         self._started_frame_id: int | None = None
         self._started_at_ns: int | None = None
-        self._points: list[NormalizedPoint] = []
+        self._sampled_points: list[NormalizedPoint] = []
         self._raw_points: list[NormalizedPoint] = []
         self._last_input_point: NormalizedPoint | None = None
         self._distance_to_next_sample = configuration.sample_distance
@@ -170,7 +170,7 @@ class LassoController:
             phase=(LassoPhase.DRAWING if self._controlling_hand is not None else LassoPhase.IDLE),
             configuration=self._configuration,
             controlling_hand=self._controlling_hand,
-            sampled_points=tuple(self._points),
+            sampled_points=tuple(self._sampled_points),
             rejection_reason=self._rejection_reason,
             cancellation_reason=self._cancellation_reason,
             geometry=self._geometry,
@@ -205,8 +205,9 @@ class LassoController:
         if owner.pinching:
             self._append_resampled(point)
             assert self._started_at_ns is not None
-            self._geometry = _measure_geometry(
-                tuple(self._raw_points),
+            self._geometry = _measure_validated_geometry(
+                sampled_points=tuple(self._sampled_points),
+                raw_points=tuple(self._raw_points),
                 started_at_ns=self._started_at_ns,
                 finished_at_ns=observation.source_captured_at_ns,
             )
@@ -227,9 +228,9 @@ class LassoController:
         self._controlling_hand = hand.hand_id
         self._started_frame_id = observation.source_frame_id
         self._started_at_ns = observation.source_captured_at_ns
-        self._points = [_index_tip(hand)]
-        self._raw_points = [self._points[0]]
-        self._last_input_point = self._points[0]
+        self._sampled_points = [_index_tip(hand)]
+        self._raw_points = [self._sampled_points[0]]
+        self._last_input_point = self._sampled_points[0]
         self._distance_to_next_sample = self._configuration.sample_distance
         self._rejection_reason = None
         self._cancellation_reason = None
@@ -254,7 +255,7 @@ class LassoController:
                 start.x + (point.x - start.x) * fraction,
                 start.y + (point.y - start.y) * fraction,
             )
-            self._points.append(start)
+            self._sampled_points.append(start)
             distance = _distance(start, point)
             self._distance_to_next_sample = self._configuration.sample_distance
             if distance <= 1e-12:
@@ -264,16 +265,17 @@ class LassoController:
 
     def _append_final(self, point: NormalizedPoint) -> None:
         self._append_resampled(point)
-        if _distance(self._points[-1], point) > 1e-9:
-            self._points.append(point)
+        if _distance(self._sampled_points[-1], point) > 1e-9:
+            self._sampled_points.append(point)
 
     def _complete(self, observation: HandObservation) -> None:
         assert self._controlling_hand is not None
         assert self._started_frame_id is not None
         assert self._started_at_ns is not None
-        points = _close_points(tuple(self._points))
-        geometry = _measure_geometry(
-            tuple(self._raw_points),
+        points = _close_points(tuple(self._sampled_points))
+        geometry = _measure_validated_geometry(
+            sampled_points=tuple(self._sampled_points),
+            raw_points=tuple(self._raw_points),
             started_at_ns=self._started_at_ns,
             finished_at_ns=observation.source_captured_at_ns,
         )
@@ -323,7 +325,7 @@ class LassoController:
         self._controlling_hand = None
         self._started_frame_id = None
         self._started_at_ns = None
-        self._points.clear()
+        self._sampled_points.clear()
         self._raw_points.clear()
         self._last_input_point = None
         self._distance_to_next_sample = self._configuration.sample_distance
@@ -365,6 +367,31 @@ def _measure_geometry(
         path_length=path_length,
         area=area,
         geometrically_valid=(len(points) >= 3 and not _has_self_intersection(closed_points)),
+    )
+
+
+def _measure_validated_geometry(
+    *,
+    sampled_points: tuple[NormalizedPoint, ...],
+    raw_points: tuple[NormalizedPoint, ...],
+    started_at_ns: int,
+    finished_at_ns: int,
+) -> LassoGeometry:
+    sampled = _measure_geometry(
+        sampled_points,
+        started_at_ns=started_at_ns,
+        finished_at_ns=finished_at_ns,
+    )
+    raw = _measure_geometry(
+        raw_points,
+        started_at_ns=started_at_ns,
+        finished_at_ns=finished_at_ns,
+    )
+    return LassoGeometry(
+        duration_ms=sampled.duration_ms,
+        path_length=sampled.path_length,
+        area=sampled.area,
+        geometrically_valid=(sampled.geometrically_valid and raw.geometrically_valid),
     )
 
 
