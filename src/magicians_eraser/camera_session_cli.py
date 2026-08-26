@@ -27,6 +27,7 @@ from magicians_eraser.hand_observation import (
     MediaPipeHandObserver,
     ObservedHand,
 )
+from magicians_eraser.lasso import NormalizedPoint
 from magicians_eraser.live_io import CameraError, LatestFrameCamera, OpenCVCamera
 from magicians_eraser.runtime import verify_runtime
 
@@ -52,7 +53,7 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
 
 
 class OpenCVCameraSessionDisplay:
-    WINDOW_NAME = "Magician's Eraser | c: capture | r: reset | d: debug | q: quit"
+    WINDOW_NAME = "Magician's Eraser | c: capture | Esc: cancel | r: reset | d: debug | q: quit"
 
     def __init__(self) -> None:
         if threading.current_thread() is not threading.main_thread():
@@ -119,6 +120,29 @@ class OpenCVCameraSessionDisplay:
                     f"count={len(debug_observation.hands)} "
                     f"callback={debug_observation.callback_ms:.1f} ms"
                 )
+            lines.append(
+                f"lasso={diagnostics.lasso.phase.value} "
+                f"owner={diagnostics.lasso.controlling_hand or 'none'} "
+                f"points={len(diagnostics.lasso.sampled_points)}"
+            )
+            lines.append(
+                "lasso thresholds "
+                f"sample={diagnostics.lasso.configuration.sample_distance:.3f} "
+                f"duration>={diagnostics.lasso.configuration.minimum_duration_ms:.0f} ms "
+                f"length>={diagnostics.lasso.configuration.minimum_path_length:.3f} "
+                f"area>={diagnostics.lasso.configuration.minimum_area:.4f}"
+            )
+            if diagnostics.lasso.rejection_reason is not None:
+                lines.append(f"lasso rejected: {diagnostics.lasso.rejection_reason.value}")
+            if diagnostics.lasso.cancellation_reason is not None:
+                lines.append(f"lasso cancelled: {diagnostics.lasso.cancellation_reason.value}")
+            if diagnostics.lasso.geometry is not None:
+                geometry = diagnostics.lasso.geometry
+                lines.append(
+                    f"lasso geometry duration={geometry.duration_ms:.1f} ms "
+                    f"length={geometry.path_length:.3f} area={geometry.area:.4f} "
+                    f"valid={int(geometry.geometrically_valid)}"
+                )
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,
@@ -130,10 +154,13 @@ class OpenCVCameraSessionDisplay:
                     2,
                     cv2.LINE_AA,
                 )
-        if calibration_message := calibration_presentation_message(diagnostics):
+        presentation_message = (
+            diagnostics.lasso.presentation_message or calibration_presentation_message(diagnostics)
+        )
+        if presentation_message:
             cv2.putText(
                 displayed,
-                calibration_message,
+                presentation_message,
                 (24, displayed.shape[0] - 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
@@ -154,6 +181,8 @@ class OpenCVCameraSessionDisplay:
             return CameraCommand.CAPTURE_CLEAN_PLATE
         if key == ord("r"):
             return CameraCommand.RESET_SESSION
+        if key == 27:
+            return CameraCommand.CANCEL_LASSO
         return CameraCommand.CONTINUE
 
     def close(self) -> None:
@@ -244,9 +273,33 @@ def render_camera_frame(
         rendered = diagnostics.clean_plate.pixels.copy()
     else:
         rendered = frame.frame.bgr.copy()
+    _draw_lasso_trail(rendered, diagnostics.lasso.sampled_points)
     if debug and diagnostics.hand_debug_observation is not None:
         _draw_hand_debug_panel(rendered, diagnostics.hand_debug_observation)
     return rendered
+
+
+def _draw_lasso_trail(
+    image: NDArray[np.uint8],
+    points: tuple[NormalizedPoint, ...],
+) -> None:
+    if not points:
+        return
+    height, width = image.shape[:2]
+    pixels = np.array(
+        [
+            (
+                min(width - 1, max(0, round(point.x * (width - 1)))),
+                min(height - 1, max(0, round(point.y * (height - 1)))),
+            )
+            for point in points
+        ],
+        dtype=np.int32,
+    )
+    if len(pixels) == 1:
+        cv2.circle(image, tuple(pixels[0]), 5, (0, 255, 255), -1, cv2.LINE_AA)
+    else:
+        cv2.polylines(image, (pixels,), False, (0, 255, 255), 4, cv2.LINE_AA)
 
 
 _HAND_CONNECTIONS = (

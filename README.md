@@ -10,6 +10,7 @@ foundation used by the remaining interaction slices. Ticket 05 adds explicit,
 motion-validated Clean Plate calibration before Target interaction can begin. Ticket
 06 adds explicit Reset and reliable recalibration after the Calibrated Scene changes.
 Ticket 07 adds asynchronous, palm-relative observation of up to two performer hands.
+Ticket 08 adds a validated, single-owner Controlling Hand Lasso interaction.
 
 ## Prepare the pinned environment
 
@@ -90,8 +91,18 @@ skeletons or raw gesture diagnostics. Debug Mode adds normalized landmarks, stab
 session hand identities, handedness, palm-relative pinch ratios and stable pinch
 states, open-palm classification, source frame identity, and callback timing. These
 appear in a source-frame-labeled diagnostic panel; delayed landmarks are never
-overlaid as though they belong to a newer live frame. The states are observations
-only; Ticket 07 does not yet draw a Lasso or trigger Reveal.
+overlaid as though they belong to a newer live frame. The states remain observations
+until calibration succeeds. In a Ready session, pinch with either hand to make it the
+Controlling Hand, trace around the intended Target with the index tip, and release the
+pinch to auto-close the yellow Lasso. A second hand cannot alter or finish the active
+trace. Press Escape to cancel; losing the Controlling Hand also cancels safely. Brief,
+short, tiny, and self-intersecting traces are rejected with retry feedback. Debug Mode
+adds Lasso ownership, sampled-point count, measured duration/path length/area, geometric
+validity, configured thresholds, and rejection or cancellation reason.
+
+Successful release produces a timestamped, source-frame-bound 1280 × 720 polygon mask
+for the next acquisition stage. Ticket 08 does not use that polygon as an erasure mask,
+segment the Target, or trigger Vanish or Reveal.
 Use `--hand-model /path/to/hand_landmarker.task` only to select another local copy of
 the same pinned, checksummed task asset.
 
