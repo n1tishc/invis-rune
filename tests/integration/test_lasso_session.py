@@ -16,6 +16,7 @@ from magicians_eraser.camera_session import (
     ProcessedFrame,
 )
 from magicians_eraser.camera_session_cli import OpenCVCameraSessionDisplay, render_camera_frame
+from magicians_eraser.compositor import CompositorConfig
 from magicians_eraser.hand_observation import (
     HandIdentity,
     HandObservation,
@@ -51,6 +52,7 @@ from magicians_eraser.temporal import (
     MaskResult,
     TargetPrompt,
 )
+from magicians_eraser.vanish import VanishCompleted, VanishConfig, VanishPhase
 from tests.lasso_support import observed_hand as _hand
 
 
@@ -466,6 +468,65 @@ class LassoCoordinatorTests(unittest.TestCase):
             )
         )
 
+    def test_replay_composites_the_current_moving_target_after_dissolve(self) -> None:
+        owner = HandIdentity(1)
+        initial_mask = np.zeros((720, 1280), dtype=np.bool_)
+        initial_mask[250:500, 400:800] = True
+        moved_mask = np.zeros((720, 1280), dtype=np.bool_)
+        moved_mask[250:500, 650:1050] = True
+        frames = tuple(
+            _target_scene_frame(frame_id, initial_mask if frame_id < 6 else moved_mask)
+            for frame_id in range(9)
+        )
+        segmenter = _TrackingProposalSegmenter(initial_mask, moved_mask)
+        acquisition = TargetMaskAcquisition(
+            segmenter,
+            TargetAcquisitionConfig(stability_frame_count=3),
+        )
+        tracking = TargetTracker(segmenter, close_segmenter=False)
+        display = _LassoDisplay(quit_after=9)
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                lasso=LassoConfig(
+                    sample_distance=0.05,
+                    minimum_duration_ms=20.0,
+                    minimum_path_length=0.5,
+                    minimum_area=0.05,
+                ),
+                target_acquisition=TargetAcquisitionConfig(stability_frame_count=3),
+                vanish=VanishConfig(
+                    dissolve_duration_ms=250,
+                    compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                ),
+            ),
+            source=_TrackingPacedSource(frames, display, segmenter, acquisition, tracking),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            clock=_SteppingClock(),
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver(
+                {
+                    0: (_hand(owner, 0.2, 0.2, pinching=True),),
+                    1: (_hand(owner, 0.8, 0.2, pinching=True),),
+                    2: (_hand(owner, 0.8, 0.8, pinching=True),),
+                    3: (_hand(owner, 0.2, 0.8, pinching=False),),
+                }
+            ),
+            target_acquisition=acquisition,
+            target_tracking=tracking,
+        ).run()
+
+        vanished_index = next(
+            index
+            for index, diagnostics in enumerate(display.diagnostics)
+            if diagnostics.vanish.phase is VanishPhase.VANISHED and display.frame_ids[index] >= 6
+        )
+        rendered = display.rendered_frames[vanished_index]
+        self.assertTrue(np.all(rendered[moved_mask] == 0))
+        self.assertTrue(np.all(rendered[initial_mask & ~moved_mask] == 30))
+        self.assertTrue(any(isinstance(event, VanishCompleted) for event in result.vanish_events))
+
     def test_acquisition_uses_the_hand_observation_for_its_exact_proposal_frame(self) -> None:
         owner = HandIdentity(1)
         target_mask = np.zeros((720, 1280), dtype=np.bool_)
@@ -547,6 +608,28 @@ def _frame(frame_id: int) -> FramePacket:
         captured_at_ns=1_000_000_000 + frame_id * 100_000_000,
         bgr=np.zeros((720, 1280, 3), dtype=np.uint8),
     )
+
+
+def _target_scene_frame(
+    frame_id: int,
+    target_mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+) -> FramePacket:
+    pixels = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    pixels[target_mask] = 200
+    return FramePacket(
+        frame_id=frame_id,
+        captured_at_ns=1_000_000_000 + frame_id * 100_000_000,
+        bgr=pixels,
+    )
+
+
+class _SteppingClock:
+    def __init__(self) -> None:
+        self._now = 10_000_000_000
+
+    def __call__(self) -> int:
+        self._now += 125_000_000
+        return self._now
 
 
 class _ScriptedHandObserver:

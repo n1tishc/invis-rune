@@ -74,6 +74,12 @@ class MaskResult:
     inference_ms: float
 
 
+def is_result_for_frame(result: MaskResult, frame: FramePacket) -> bool:
+    """Whether a temporal result is safe to render on this exact source frame."""
+
+    return result.frame_id == frame.frame_id and result.captured_at_ns == frame.captured_at_ns
+
+
 class TemporalSegmenter(Protocol):
     def propose(self, frame: FramePacket, prompt: TargetPrompt) -> list[MaskCandidate]: ...
 

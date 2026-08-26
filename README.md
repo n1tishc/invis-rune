@@ -13,7 +13,8 @@ Ticket 07 adds asynchronous, palm-relative observation of up to two performer ha
 Ticket 08 adds a validated, single-owner Controlling Hand Lasso interaction. Ticket
 09 turns that Lasso into segmentation prompts and accepts only a safe, stable,
 pixel-accurate Target mask. Ticket 10 assigns that accepted physical Target one
-identity and begins temporal tracking from its validated pixels.
+identity and begins temporal tracking from its validated pixels. Ticket 11 dissolves
+that moving Target into the frozen Clean Plate.
 
 ## Prepare the pinned environment
 
@@ -130,6 +131,18 @@ identity, mask outline, quality signal, and inference time. A result is rendered
 on its own source frame; mismatched, stale, or unrelated results clear temporal state
 and leave the object visible. Pressing `r` clears the Target identity and temporal
 state as well as the Clean Plate.
+
+Ticket 11 automatically starts a deterministic 250 ms `Vanishing…` dissolve when
+temporal tracking has locked the Target. There is no capture or input pause: each
+frame-correct tracked mask replaces the Target's current pixels with corresponding
+pixels from the immutable accepted Clean Plate, so the replacement follows
+translation, rotation, and apparent scale rather than the original Lasso location.
+The replacement mask uses the conservative configured dilation and feathering; pixels
+outside it, including shadows, reflections, and refractions, remain live. During the
+active Vanish, only frames paired to a validated tracked result are presented, so a
+newer unpaired live frame cannot accidentally reveal the Target. Presentation Mode
+shows the intentional dissolve and concise state feedback. Debug Mode additionally
+labels the raw, validated, expanded, feathered, and composed mask stages.
 Use `--hand-model /path/to/hand_landmarker.task` only to select another local copy of
 the same pinned, checksummed task asset.
 

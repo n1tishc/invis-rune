@@ -54,6 +54,14 @@ from magicians_eraser.target_tracking import (
 )
 from magicians_eraser.temporal import FramePacket
 from magicians_eraser.trackers.edgetam import DEFAULT_CHECKPOINT, DEFAULT_CONFIG
+from magicians_eraser.vanish import (
+    NullVanishCoordinator,
+    VanishConfig,
+    VanishCoordinator,
+    VanishCoordinatorProtocol,
+    VanishEvent,
+    VanishView,
+)
 
 MAX_PENDING_ACQUISITION_FRAMES = 64
 
@@ -88,6 +96,7 @@ class CameraSessionConfig:
     lasso: LassoConfig = field(default_factory=LassoConfig)
     target_acquisition: TargetAcquisitionConfig = field(default_factory=TargetAcquisitionConfig)
     target_tracking: TargetTrackingConfig = field(default_factory=TargetTrackingConfig)
+    vanish: VanishConfig = field(default_factory=VanishConfig)
     hand_model_path: Path = DEFAULT_HAND_MODEL_PATH
     tracker_checkpoint_path: Path = DEFAULT_CHECKPOINT
     tracker_config_path: Path = DEFAULT_CONFIG
@@ -148,6 +157,7 @@ class DisplayDiagnostics:
         default_factory=lambda: NullTargetMaskAcquisition().view
     )
     target_tracking: TargetTrackingView = field(default_factory=lambda: NullTargetTracking().view)
+    vanish: VanishView = field(default_factory=lambda: NullVanishCoordinator().view)
 
 
 @dataclass(frozen=True)
@@ -170,6 +180,7 @@ class CameraSessionResult:
     lasso_events: tuple[LassoEvent, ...]
     target_acquisition_events: tuple[TargetAcquisitionEvent, ...]
     target_tracking_events: tuple[TargetTrackingEvent, ...]
+    vanish_events: tuple[VanishEvent, ...]
 
 
 class CameraFrameSource(Protocol):
@@ -267,6 +278,7 @@ class _SessionMetrics:
         lasso: LassoView,
         target_acquisition: TargetAcquisitionView,
         target_tracking: TargetTrackingView,
+        vanish: VanishView,
     ) -> DisplayDiagnostics:
         end_to_end_ms = (presented_at_ns - processed.frame.captured_at_ns) / 1_000_000
         display_interval_ms = 0.0
@@ -297,6 +309,7 @@ class _SessionMetrics:
             lasso=lasso,
             target_acquisition=target_acquisition,
             target_tracking=target_tracking,
+            vanish=vanish,
             presented_at_ns=presented_at_ns,
         )
 
@@ -311,6 +324,7 @@ class _SessionMetrics:
         lasso_events: tuple[LassoEvent, ...],
         target_acquisition_events: tuple[TargetAcquisitionEvent, ...],
         target_tracking_events: tuple[TargetTrackingEvent, ...],
+        vanish_events: tuple[VanishEvent, ...],
     ) -> CameraSessionResult:
         return CameraSessionResult(
             displayed_frames=displayed_frames,
@@ -331,6 +345,7 @@ class _SessionMetrics:
             lasso_events=lasso_events,
             target_acquisition_events=target_acquisition_events,
             target_tracking_events=target_tracking_events,
+            vanish_events=vanish_events,
         )
 
 
@@ -349,6 +364,7 @@ class CameraSession:
         hand_observer: HandObserver | None = None,
         target_acquisition: TargetAcquirer | None = None,
         target_tracking: TargetTrackingCoordinator | None = None,
+        vanish: VanishCoordinatorProtocol | None = None,
     ) -> None:
         self._configuration = configuration
         self._source = source
@@ -361,6 +377,7 @@ class CameraSession:
             configuration.target_acquisition
         )
         self._target_tracking = target_tracking or NullTargetTracking(configuration.target_tracking)
+        self._vanish = vanish or VanishCoordinator(configuration.vanish)
 
     def run(self, *, initial_frame: FramePacket | None = None) -> CameraSessionResult:
         processing_input: LatestValueSlot[FramePacket] = LatestValueSlot()
@@ -402,6 +419,7 @@ class CameraSession:
                     lasso.cancel(LassoCancellationReason.RESET, cancelled_at_ns=self._clock())
                     self._target_acquisition.reset()
                     self._target_tracking.reset()
+                    self._vanish.reset()
                     pending_acquisition_frames.clear()
                     last_presented_tracking_result = None
                     calibration.request_reset()
@@ -446,6 +464,7 @@ class CameraSession:
                     and self._target_acquisition.view.phase is TargetAcquisitionPhase.ACCEPTED
                 ):
                     self._target_acquisition.reset()
+                    self._vanish.reset()
                 if frame is not None:
                     pending_acquisition_frames[frame.frame_id] = frame
                 if self._target_acquisition.view.phase is TargetAcquisitionPhase.EVALUATING:
@@ -502,10 +521,25 @@ class CameraSession:
                         last_presented_tracking_result = result_identity
                 if outcome is None:
                     continue
+                presented_at_ns = self._clock()
+                vanish_render = self._vanish.render(
+                    outcome.frame,
+                    tracking,
+                    calibration.clean_plate,
+                    presented_at_ns=presented_at_ns,
+                )
+                if vanish_render is not None:
+                    outcome = ProcessedFrame(
+                        frame=vanish_render.frame,
+                        processing_started_at_ns=outcome.processing_started_at_ns,
+                        processing_finished_at_ns=outcome.processing_finished_at_ns,
+                    )
+                elif self._vanish.view.requires_tracked_frame:
+                    continue
                 hand_observation = self._hand_observer.observation_for(outcome.frame.frame_id)
                 diagnostics = metrics.diagnostics(
                     processed=outcome,
-                    presented_at_ns=self._clock(),
+                    presented_at_ns=presented_at_ns,
                     runtime=self._runtime_snapshot(processing_input, display_output),
                     calibration=calibration.view,
                     clean_plate=calibration.clean_plate,
@@ -515,6 +549,7 @@ class CameraSession:
                     lasso=lasso.view,
                     target_acquisition=self._target_acquisition.view,
                     target_tracking=tracking,
+                    vanish=self._vanish.view,
                 )
                 self._display.show(outcome, diagnostics, debug=debug)
                 displayed_frames += 1
@@ -526,6 +561,7 @@ class CameraSession:
             display_output.close()
             self._processor.close()
             self._hand_observer.close()
+            self._vanish.close()
             self._target_tracking.close()
             self._target_acquisition.close()
             self._display.close()
@@ -539,6 +575,7 @@ class CameraSession:
             lasso_events=lasso.events,
             target_acquisition_events=self._target_acquisition.events,
             target_tracking_events=self._target_tracking.events,
+            vanish_events=self._vanish.events,
         )
 
     def _runtime_snapshot(

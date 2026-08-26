@@ -45,8 +45,9 @@ from magicians_eraser.target_tracking import (
     TargetTrackingPhase,
     TargetTrackingView,
 )
-from magicians_eraser.temporal import FramePacket, MaskResult
+from magicians_eraser.temporal import FramePacket, is_result_for_frame
 from magicians_eraser.trackers.edgetam_live import EdgeTAMLiveSegmenter
+from magicians_eraser.vanish import VanishPhase, VanishView
 
 
 def parse_camera_session_config(arguments: Sequence[str] | None = None) -> CameraSessionConfig:
@@ -205,6 +206,19 @@ class OpenCVCameraSessionDisplay:
                 )
             if tracking.failure_reason is not None:
                 lines.append(f"tracking rejected: {tracking.failure_reason.value}")
+            vanish = diagnostics.vanish
+            lines.append(
+                f"vanish={vanish.phase.value} target={vanish.target_id or 'none'} "
+                f"dissolve={vanish.dissolve_progress:.2f}"
+            )
+            lines.append(
+                "vanish masks "
+                f"raw={_mask_pixels(vanish.raw_mask)} "
+                f"validated={_mask_pixels(vanish.validated_mask)} "
+                f"expanded={_mask_pixels(vanish.expanded_mask)} "
+                f"feathered={_mask_pixels(vanish.feathered_mask)} "
+                f"composed={_mask_pixels(vanish.composed_mask)}"
+            )
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,
@@ -217,7 +231,8 @@ class OpenCVCameraSessionDisplay:
                     cv2.LINE_AA,
                 )
         presentation_message = (
-            diagnostics.target_tracking.presentation_message
+            diagnostics.vanish.presentation_message
+            or diagnostics.target_tracking.presentation_message
             or diagnostics.target_acquisition.presentation_message
             or diagnostics.lasso.presentation_message
             or calibration_presentation_message(diagnostics)
@@ -371,17 +386,19 @@ def render_camera_frame(
     else:
         rendered = frame.frame.bgr.copy()
     _draw_lasso_trail(rendered, diagnostics.lasso.sampled_points)
-    tracking_result = diagnostics.target_tracking.result
-    if tracking_result is not None and _result_matches_frame(tracking_result, frame.frame):
-        _blend_mask(rendered, tracking_result.mask, (0, 255, 0), 0.30)
-    elif (
-        diagnostics.target_tracking.phase is TargetTrackingPhase.IDLE
-        and diagnostics.target_acquisition.accepted_mask is not None
-    ):
-        _blend_mask(rendered, diagnostics.target_acquisition.accepted_mask, (0, 255, 0), 0.30)
+    if diagnostics.vanish.phase is VanishPhase.IDLE:
+        tracking_result = diagnostics.target_tracking.result
+        if tracking_result is not None and is_result_for_frame(tracking_result, frame.frame):
+            _blend_mask(rendered, tracking_result.mask, (0, 255, 0), 0.30)
+        elif (
+            diagnostics.target_tracking.phase is TargetTrackingPhase.IDLE
+            and diagnostics.target_acquisition.accepted_mask is not None
+        ):
+            _blend_mask(rendered, diagnostics.target_acquisition.accepted_mask, (0, 255, 0), 0.30)
     if debug:
         _draw_acquisition_debug(rendered, diagnostics.target_acquisition)
         _draw_tracking_debug(rendered, diagnostics.target_tracking, frame.frame)
+        _draw_vanish_debug(rendered, diagnostics.vanish)
     if debug and diagnostics.hand_debug_observation is not None:
         _draw_hand_debug_panel(rendered, diagnostics.hand_debug_observation)
     return rendered
@@ -409,12 +426,25 @@ def _draw_tracking_debug(
     frame: FramePacket,
 ) -> None:
     result = tracking.result
-    if result is not None and _result_matches_frame(result, frame):
+    if result is not None and is_result_for_frame(result, frame):
         _draw_mask_outline(image, result.mask, (0, 255, 0))
 
 
-def _result_matches_frame(result: MaskResult, frame: FramePacket) -> bool:
-    return result.frame_id == frame.frame_id and result.captured_at_ns == frame.captured_at_ns
+def _draw_vanish_debug(image: NDArray[np.uint8], vanish: VanishView) -> None:
+    masks = (
+        ("raw", vanish.raw_mask, (0, 220, 255)),
+        ("validated", vanish.validated_mask, (255, 0, 255)),
+        ("expanded", vanish.expanded_mask, (255, 255, 0)),
+        ("feathered", vanish.feathered_mask, (255, 0, 0)),
+        ("composed", vanish.composed_mask, (0, 255, 0)),
+    )
+    for _label, mask, color in masks:
+        if mask is not None:
+            _draw_mask_outline(image, mask, color)
+
+
+def _mask_pixels(mask: NDArray[np.bool_] | None) -> int:
+    return 0 if mask is None else int(np.count_nonzero(mask))
 
 
 def _blend_mask(

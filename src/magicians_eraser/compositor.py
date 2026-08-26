@@ -24,6 +24,18 @@ class CompositorStateError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class CompositedFrame:
+    """One rendered frame plus the mask stages that produced it."""
+
+    pixels: NDArray[np.uint8]
+    raw_mask: NDArray[np.bool_]
+    validated_mask: NDArray[np.bool_]
+    expanded_mask: NDArray[np.bool_]
+    feathered_mask: NDArray[np.bool_]
+    composed_mask: NDArray[np.bool_]
+
+
+@dataclass(frozen=True)
 class CompositorConfig:
     """Conservative Target-mask treatment in canonical display pixels."""
 
@@ -75,6 +87,14 @@ class CleanPlateCompositor:
         live_frame_bgr: NDArray[np.generic],
         target_mask: NDArray[np.generic],
     ) -> NDArray[np.uint8]:
+        return self.compose(live_frame_bgr, target_mask).pixels
+
+    def compose(
+        self,
+        live_frame_bgr: NDArray[np.generic],
+        target_mask: NDArray[np.generic],
+    ) -> CompositedFrame:
+        """Render one frame and retain every intentional mask stage for Debug Mode."""
         clean_plate = self._clean_plate
         if clean_plate is None:
             raise CompositorStateError("Clean Plate was reset; calibrate before rendering")
@@ -87,14 +107,24 @@ class CleanPlateCompositor:
         core = _expand_mask(mask, self._configuration.mask_expansion_px)
         output = np.ascontiguousarray(live_frame).copy()
         cv2.copyTo(clean_plate, core, output)
-        _feather_outer_edge(
+        feathered = _feather_outer_edge(
             output,
             live_frame,
             clean_plate,
             core,
             self._configuration.edge_feather_px,
         )
-        return output
+        raw = _owned_mask(mask)
+        validated = _owned_mask(mask)
+        expanded = _owned_mask(core > 0)
+        return CompositedFrame(
+            pixels=output,
+            raw_mask=raw,
+            validated_mask=validated,
+            expanded_mask=expanded,
+            feathered_mask=_owned_mask(feathered),
+            composed_mask=_owned_mask(expanded | feathered),
+        )
 
     def reset(self) -> None:
         """Discard the frozen plate; repeated resets have the same observable result."""
@@ -134,6 +164,12 @@ def _canonical_mask_view(mask: NDArray[np.generic]) -> NDArray[np.bool_]:
     return cast(NDArray[np.bool_], mask)
 
 
+def _owned_mask(mask: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    owned = np.ascontiguousarray(mask).copy()
+    owned.flags.writeable = False
+    return owned
+
+
 def _expand_mask(mask: NDArray[np.bool_], expansion_px: int) -> NDArray[np.uint8]:
     binary = mask.astype(np.uint8) * 255
     if expansion_px == 0:
@@ -149,9 +185,9 @@ def _feather_outer_edge(
     clean_plate: NDArray[np.uint8],
     core: NDArray[np.uint8],
     feather_px: int,
-) -> None:
+) -> NDArray[np.bool_]:
     if feather_px == 0:
-        return
+        return np.zeros(CANONICAL_MASK_SHAPE, dtype=np.bool_)
 
     kernel_size = feather_px * 2 + 1
     blurred = cv2.GaussianBlur(
@@ -160,11 +196,12 @@ def _feather_outer_edge(
         sigmaX=max(feather_px / 2.0, 0.5),
         borderType=cv2.BORDER_CONSTANT,
     )
-    edge = (blurred > 0) & (core == 0)
+    edge = cast(NDArray[np.bool_], (blurred > 0) & (core == 0))
     if not edge.any():
-        return
+        return edge
 
     alpha = blurred[edge].astype(np.float32)[:, np.newaxis] / 255.0
     foreground = live_frame[edge].astype(np.float32)
     background = clean_plate[edge].astype(np.float32)
     output[edge] = np.rint(foreground + (background - foreground) * alpha).astype(np.uint8)
+    return edge
