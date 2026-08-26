@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import unittest
-from collections.abc import Sequence
-from contextlib import redirect_stderr
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+from magicians_eraser.calibration import CalibrationConfig
 from magicians_eraser.camera_session import (
     CameraCommand,
     CameraSession,
@@ -19,12 +22,23 @@ from magicians_eraser.camera_session import (
     ProcessedFrame,
     write_camera_session_report,
 )
-from magicians_eraser.camera_session_cli import parse_camera_session_config
+from magicians_eraser.camera_session_cli import (
+    camera_main,
+    fixture_recording_indicator,
+    parse_camera_session_config,
+    render_camera_frame,
+)
 from magicians_eraser.live_io import (
     CameraError,
     LatestFrameCamera,
     LatestValueSlot,
     OpenCVCamera,
+)
+from magicians_eraser.recording import (
+    DevelopmentFixtureSource,
+    RecordingError,
+    _DevelopmentFixtureRecorder,
+    curate_development_fixture,
 )
 from magicians_eraser.temporal import FramePacket
 
@@ -72,9 +86,162 @@ class CameraSessionTests(unittest.TestCase):
             parse_camera_session_config(("--report", "/tmp/vanish-report.json")).report_path,
             Path("/tmp/vanish-report.json"),
         )
+        self.assertEqual(
+            parse_camera_session_config(
+                ("--record-fixture", "local-recordings/development-fixture")
+            ).fixture_recording_directory,
+            Path("local-recordings/development-fixture"),
+        )
 
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_camera_session_config(("--width", "640"))
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_camera_session_config(("--record-fixture", "/tmp/development-fixture"))
+
+    def test_development_fixture_recording_is_opt_in_and_captures_raw_inputs(self) -> None:
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            with _working_directory(workspace):
+                fixture = Path("local-recordings/recording")
+                configuration = CameraSessionConfig(
+                    calibration=_permissive_calibration(),
+                    fixture_recording_directory=fixture,
+                    handoff_poll_seconds=0.001,
+                )
+                display = _CaptureThenQuitDisplay()
+                recorder = _fixture_recorder(fixture)
+                CameraSession(
+                    configuration=configuration,
+                    source=_ScriptedSource(tuple(_frame(index) for index in range(8))),
+                    processor=_RecordingProcessor(),
+                    display=display,
+                    clock=_TickingClock(start=2_000_000_000, step=1_000_000),
+                    _fixture_recorder=recorder,
+                ).run()
+
+                manifest = json.loads(
+                    (fixture / "development-recording.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest["schema_version"], 1)
+                self.assertEqual(manifest["kind"], "development-camera-fixture")
+                self.assertEqual(manifest["camera"]["requested_resolution"], [1280, 720])
+                self.assertEqual(manifest["commands"][0]["command"], "capture-clean-plate")
+                self.assertGreaterEqual(len(manifest["frames"]), 3)
+                self.assertTrue(all("captured_at_ns" in entry for entry in manifest["frames"]))
+                self.assertTrue((fixture / manifest["frames"][0]["file"]).is_file())
+                self.assertEqual(len(manifest["clean_plates"]), 1)
+                self.assertTrue((fixture / manifest["clean_plates"][0]["file"]).is_file())
+                replay = DevelopmentFixtureSource.open(fixture)
+                self.assertEqual(replay.frames[0].frame_id, 0)
+                self.assertEqual(replay.frames[0].captured_at_ns, 1_000_000_000)
+                self.assertTrue(np.array_equal(replay.frames[0].bgr, _frame(0).bgr))
+                self.assertEqual(replay.commands[0].command, "capture-clean-plate")
+                self.assertEqual(len(replay.clean_plates), 1)
+                with patch("magicians_eraser.camera_session_cli.cv2.putText") as put_text:
+                    render_camera_frame(display.presented[0], display.diagnostics[0])
+                self.assertIn(
+                    "RECORDING DEVELOPMENT FIXTURE",
+                    [call.args[1] for call in put_text.call_args_list],
+                )
+                curated = workspace / "shared-fixture"
+                with self.assertRaisesRegex(RecordingError, "confirm-consent"):
+                    curate_development_fixture(fixture, curated, consent_confirmed=False)
+                curate_development_fixture(fixture, curated, consent_confirmed=True)
+                self.assertTrue((curated / "development-recording.json").is_file())
+
+    def test_normal_session_does_not_persist_camera_imagery(self) -> None:
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            with _working_directory(workspace):
+                display = _CaptureResetThenQuitDisplay()
+                CameraSession(
+                    configuration=CameraSessionConfig(
+                        calibration=_permissive_calibration(),
+                        fixture_recording_directory=Path("local-recordings/not-started"),
+                        handoff_poll_seconds=0.001,
+                    ),
+                    source=_ScriptedSource(tuple(_frame(index) for index in range(8))),
+                    processor=_RecordingProcessor(),
+                    display=display,
+                ).run()
+
+            self.assertEqual(list(workspace.iterdir()), [])
+            self.assertTrue(
+                all(item.fixture_recording_directory is None for item in display.diagnostics)
+            )
+
+    def test_failed_recording_session_discards_its_staging_directory(self) -> None:
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            with _working_directory(workspace):
+                fixture = Path("local-recordings/recording")
+                with self.assertRaisesRegex(RuntimeError, "camera frame processor failed"):
+                    recorder = _fixture_recorder(fixture)
+                    CameraSession(
+                        configuration=CameraSessionConfig(
+                            fixture_recording_directory=fixture,
+                            handoff_poll_seconds=0.001,
+                        ),
+                        source=_ScriptedSource((_frame(0),)),
+                        processor=_StaleProcessor(),
+                        display=_NeverQuitDisplay(),
+                        _fixture_recorder=recorder,
+                    ).run()
+
+                self.assertFalse(fixture.exists())
+                self.assertFalse((Path("local-recordings") / ".recording.part").exists())
+
+    def test_startup_failure_discards_the_private_recording_staging_directory(self) -> None:
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            with _working_directory(workspace):
+                configuration = CameraSessionConfig(
+                    fixture_recording_directory=Path("local-recordings/recording")
+                )
+                source = _StartupFailureSource()
+                resource = MagicMock()
+                with (
+                    patch(
+                        "magicians_eraser.camera_session_cli.parse_camera_session_config",
+                        return_value=configuration,
+                    ),
+                    patch("magicians_eraser.camera_session_cli.verify_runtime"),
+                    patch("magicians_eraser.camera_session_cli.load_backend"),
+                    patch(
+                        "magicians_eraser.camera_session_cli.preflight_backend", return_value=False
+                    ),
+                    patch(
+                        "magicians_eraser.camera_session_cli.MediaPipeHandObserver.open",
+                        return_value=resource,
+                    ),
+                    patch(
+                        "magicians_eraser.camera_session_cli.EdgeTAMLiveSegmenter.load",
+                        return_value=resource,
+                    ),
+                    patch(
+                        "magicians_eraser.camera_session_cli.TargetMaskAcquisition",
+                        return_value=resource,
+                    ),
+                    patch(
+                        "magicians_eraser.camera_session_cli.TargetTracker", return_value=resource
+                    ),
+                    patch("magicians_eraser.camera_session_cli.OpenCVCamera.open"),
+                    patch(
+                        "magicians_eraser.camera_session_cli.LatestFrameCamera", return_value=source
+                    ),
+                ):
+                    self.assertEqual(camera_main(), 2)
+
+                self.assertTrue(source.closed)
+                self.assertFalse(Path("local-recordings/recording").exists())
+                self.assertFalse(Path("local-recordings/.recording.part").exists())
+
+    def test_enabled_recording_has_a_persistent_presentation_indicator(self) -> None:
+        self.assertEqual(
+            fixture_recording_indicator(Path("local-recordings/demo")),
+            "RECORDING DEVELOPMENT FIXTURE",
+        )
+        self.assertIsNone(fixture_recording_indicator(None))
 
     def test_debug_toggle_does_not_change_processing_and_quit_closes_every_boundary(self) -> None:
         frames = tuple(_frame(index) for index in range(3))
@@ -234,6 +401,38 @@ def _frame(frame_id: int) -> FramePacket:
     )
 
 
+def _permissive_calibration() -> CalibrationConfig:
+    return CalibrationConfig(
+        burst_size=3,
+        maximum_motion_score=255.0,
+        minimum_sharpness_score=0.0,
+        maximum_exposure_range=255.0,
+    )
+
+
+def _fixture_recorder(directory: Path) -> _DevelopmentFixtureRecorder:
+    return _DevelopmentFixtureRecorder(
+        directory,
+        session_metadata={
+            "camera_id": 0,
+            "requested_resolution": [1280, 720],
+            "capture_resolution": [1920, 1080],
+            "canonical_resolution": [1280, 720],
+            "tracker_inference_resolution": 1024,
+        },
+    )
+
+
+@contextmanager
+def _working_directory(directory: Path) -> Iterator[None]:
+    previous_directory = Path.cwd()
+    os.chdir(directory)
+    try:
+        yield
+    finally:
+        os.chdir(previous_directory)
+
+
 class _ScriptedSource:
     capture_resolution = (1920, 1080)
     canonical_resolution = (1280, 720)
@@ -246,6 +445,21 @@ class _ScriptedSource:
     def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
         del timeout_seconds
         return next(self._frames, None)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _StartupFailureSource:
+    capture_resolution = (1920, 1080)
+    canonical_resolution = (1280, 720)
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
+        del timeout_seconds
+        raise CameraError("camera disconnected during startup")
 
     def close(self) -> None:
         self.closed = True
@@ -301,6 +515,7 @@ class _StopAwareBlockingProcessor(_RecordingProcessor):
 class _ScriptedDisplay:
     def __init__(self) -> None:
         self.presented: list[ProcessedFrame] = []
+        self.diagnostics: list[DisplayDiagnostics] = []
         self.debug_states: list[bool] = []
         self.thread_ids: list[int] = []
         self.closed = False
@@ -313,7 +528,7 @@ class _ScriptedDisplay:
         *,
         debug: bool,
     ) -> None:
-        del diagnostics
+        self.diagnostics.append(diagnostics)
         self.presented.append(frame)
         self.debug_states.append(debug)
         self.thread_ids.append(threading.get_ident())
@@ -358,6 +573,48 @@ class _QuitAfterFourPollsDisplay(_ScriptedDisplay):
     def poll(self) -> CameraCommand:
         self._polls += 1
         return CameraCommand.QUIT if self._polls == 4 else CameraCommand.CONTINUE
+
+
+class _CaptureThenQuitDisplay(_ScriptedDisplay):
+    def __init__(self) -> None:
+        super().__init__()
+        self._capture_requested = False
+        self._calibrated = False
+
+    def show(
+        self,
+        frame: ProcessedFrame,
+        diagnostics: DisplayDiagnostics,
+        *,
+        debug: bool,
+    ) -> None:
+        self._calibrated = self._calibrated or diagnostics.calibration.target_selection_available
+        super().show(frame, diagnostics, debug=debug)
+
+    def poll(self) -> CameraCommand:
+        if not self._capture_requested:
+            self._capture_requested = True
+            return CameraCommand.CAPTURE_CLEAN_PLATE
+        return (
+            CameraCommand.QUIT
+            if self._calibrated and len(self.presented) >= 4
+            else CameraCommand.CONTINUE
+        )
+
+
+class _CaptureResetThenQuitDisplay(_CaptureThenQuitDisplay):
+    def __init__(self) -> None:
+        super().__init__()
+        self._reset_requested = False
+
+    def poll(self) -> CameraCommand:
+        if not self._capture_requested:
+            self._capture_requested = True
+            return CameraCommand.CAPTURE_CLEAN_PLATE
+        if self._calibrated and not self._reset_requested:
+            self._reset_requested = True
+            return CameraCommand.RESET_SESSION
+        return CameraCommand.QUIT if self._reset_requested else CameraCommand.CONTINUE
 
 
 class _ScriptedCapture:

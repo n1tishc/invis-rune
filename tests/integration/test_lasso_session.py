@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import os
 import threading
 import unittest
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
@@ -74,6 +78,79 @@ from tests.lasso_support import observed_hand as _hand
 
 
 class LassoCoordinatorTests(unittest.TestCase):
+    def test_disabled_session_never_persists_vanish_reveal_or_tracking_loss_images(self) -> None:
+        with TemporaryDirectory() as directory, _working_directory(Path(directory)):
+            target_mask = np.zeros((720, 1280), dtype=np.bool_)
+            target_mask[300:400, 500:620] = True
+
+            reveal_display = _LassoDisplay(quit_after=12)
+            CameraSession(
+                configuration=CameraSessionConfig(
+                    handoff_poll_seconds=0.001,
+                    vanish=VanishConfig(
+                        dissolve_duration_ms=1,
+                        compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                        reveal=RevealGestureConfig(
+                            post_vanish_cooldown_ms=0,
+                            minimum_side_to_side_amplitude_px=200,
+                            minimum_direction_delta_px=40,
+                            required_direction_reversals=2,
+                        ),
+                        tracking_loss=TrackingLossConfig(maximum_result_age_ms=1_000_000_000_000),
+                    ),
+                ),
+                source=_PacedSource(
+                    tuple(_target_scene_frame(frame_id, target_mask) for frame_id in range(14)),
+                    reveal_display,
+                ),
+                processor=IdentityFrameProcessor(),
+                display=reveal_display,
+                clock=_SteppingClock(),
+                calibration=_ready_calibration(),
+                hand_observer=_ScriptedHandObserver(
+                    {
+                        frame_id: (_open_wave_hand(x),)
+                        for frame_id, x in enumerate((0.10, 0.45, 0.80, 0.45, 0.10, 0.45), start=2)
+                    }
+                ),
+                target_tracking=_AlwaysTracking(target_mask),
+            ).run()
+
+            loss_display = _LassoDisplay(quit_after=7)
+            CameraSession(
+                configuration=CameraSessionConfig(
+                    handoff_poll_seconds=0.001,
+                    vanish=VanishConfig(
+                        dissolve_duration_ms=1,
+                        compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                        tracking_loss=TrackingLossConfig(occlusion_grace_ms=0),
+                    ),
+                ),
+                source=_PacedSource(
+                    tuple(_target_scene_frame(frame_id, target_mask) for frame_id in range(8)),
+                    loss_display,
+                ),
+                processor=IdentityFrameProcessor(),
+                display=loss_display,
+                clock=_SteppingClock(),
+                calibration=_ready_calibration(),
+                hand_observer=_ScriptedHandObserver({}),
+                target_tracking=_AlwaysTracking(target_mask, empty_from_frame_id=2),
+            ).run()
+
+            self.assertTrue(
+                any(
+                    item.vanish.phase is VanishPhase.REVEALED for item in reveal_display.diagnostics
+                )
+            )
+            self.assertTrue(
+                any(
+                    item.vanish.phase is VanishPhase.TRACKING_LOST
+                    for item in loss_display.diagnostics
+                )
+            )
+            self.assertFalse(Path("local-recordings").exists())
+
     def test_slow_tracker_stays_bounded_and_ends_vanish_as_tracking_loss(self) -> None:
         target_mask = np.zeros((720, 1280), dtype=np.bool_)
         target_mask[300:400, 500:620] = True
@@ -774,6 +851,16 @@ def _ready_calibration() -> CleanPlateCalibration:
         calibration.observe(_frame(frame_id))
     calibration.close()
     return calibration
+
+
+@contextmanager
+def _working_directory(directory: Path) -> Iterator[None]:
+    previous_directory = Path.cwd()
+    os.chdir(directory)
+    try:
+        yield
+    finally:
+        os.chdir(previous_directory)
 
 
 def _frame(frame_id: int) -> FramePacket:

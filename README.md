@@ -17,7 +17,9 @@ identity and begins temporal tracking from its validated pixels. Ticket 11 disso
 that moving Target into the frozen Clean Plate. Ticket 12 preserves visible hands
 crossing the Vanish without filling the gaps between fingers. Ticket 13 lets either
 hand Reveal the sole vanished Target with a deliberate open-palm side-to-side wave.
-Ticket 14 ends the illusion safely when tracking becomes untrustworthy.
+Ticket 14 ends the illusion safely when tracking becomes untrustworthy. Ticket 16 adds
+explicitly opted-in, private development fixture recording; it does not enable
+recording during ordinary camera use.
 
 ## Prepare the pinned environment
 
@@ -193,6 +195,44 @@ handoffs. If downstream work falls behind, stale frames are replaced and counted
 instead of accumulating latency. The final terminal summary reports numerical
 capture, display, processing, end-to-end, and drop metrics. No webcam frame, mask, or
 rendered image is written to disk unless the explicit numerical report is requested.
+
+## Record a private development fixture
+
+Normal `run-camera` sessions retain no camera imagery, masks, Clean Plates, or
+rendered video. To record a repeatable development fixture, explicitly choose a new
+directory under the Git-ignored `local-recordings/` directory:
+
+```bash
+.venv/bin/run-camera --camera 0 \
+  --record-fixture local-recordings/cube-2026-08-26
+```
+
+The window carries a persistent red `RECORDING DEVELOPMENT FIXTURE` banner in both
+Presentation and Debug Modes for the entire run. A clean quit publishes the chosen
+directory with lossless raw, timestamped camera PNGs, every accepted Clean Plate, and
+`development-recording.json`. That manifest contains camera geometry, tracker
+resolution, recorded command timings, frame timestamps, and Clean Plate acceptance
+times needed to replay the session deterministically. The recorder writes neither
+masks nor rendered video, and it performs no upload, telemetry, cloud inference, or
+background synchronization. If startup or the session fails, its private staging
+directory is discarded rather than published.
+
+`--report /path/report.json` remains a separate, explicit numerical-only option. It
+does not retain frames; it may be combined with fixture recording when both artifacts
+are wanted.
+
+Private recordings are not shared test data. After obtaining consent from everyone
+and for every visible scene, curate one with the deliberately separate command:
+
+```bash
+.venv/bin/curate-development-fixture \
+  --source local-recordings/cube-2026-08-26 \
+  --output /path/to/shared-test-fixtures/cube-2026-08-26 \
+  --confirm-consent
+```
+
+The curation command refuses to run without that confirmation and never uploads the
+fixture. It copies only to the explicitly named local destination.
 
 ## Replay a supplied Target mask
 

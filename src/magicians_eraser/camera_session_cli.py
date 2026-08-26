@@ -36,6 +36,10 @@ from magicians_eraser.hand_observation import (
 )
 from magicians_eraser.lasso import NormalizedPoint
 from magicians_eraser.live_io import CameraError, LatestFrameCamera, OpenCVCamera
+from magicians_eraser.recording import (
+    PRIVATE_DEVELOPMENT_FIXTURE_DIRECTORY,
+    _DevelopmentFixtureRecorder,
+)
 from magicians_eraser.runtime import verify_runtime
 from magicians_eraser.target_acquisition import (
     TargetAcquisitionView,
@@ -74,7 +78,17 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
         type=Path,
         help="write one explicit numerical live-Vanish report; refuses to overwrite",
     )
+    parser.add_argument(
+        "--record-fixture",
+        type=Path,
+        help="explicitly record a private development fixture; refuses to overwrite",
+    )
     options = parser.parse_args(arguments)
+    fixture_directory = options.record_fixture
+    if fixture_directory is not None and not fixture_directory.resolve().is_relative_to(
+        PRIVATE_DEVELOPMENT_FIXTURE_DIRECTORY.resolve()
+    ):
+        parser.error("--record-fixture must be a new directory under local-recordings/")
     return CameraSessionConfig(
         camera_id=options.camera,
         width=options.width,
@@ -82,6 +96,7 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
         hand_model_path=options.hand_model,
         tracker_inference_resolution=options.inference_resolution,
         report_path=options.report,
+        fixture_recording_directory=fixture_directory,
     )
 
 
@@ -137,6 +152,11 @@ class OpenCVCameraSessionDisplay:
                 "exposure<="
                 f"{diagnostics.calibration.configuration.maximum_exposure_range:.2f}",
             ]
+            if diagnostics.fixture_recording_directory is not None:
+                lines.append(
+                    "fixture recording=active "
+                    f"directory={diagnostics.fixture_recording_directory.resolve()}"
+                )
             measurements = diagnostics.calibration.measurements
             if measurements is not None:
                 lines.append(
@@ -279,6 +299,7 @@ class OpenCVCameraSessionDisplay:
                     2,
                     cv2.LINE_AA,
                 )
+            _draw_fixture_recording_indicator(displayed, diagnostics.fixture_recording_directory)
         presentation_message = (
             diagnostics.vanish.presentation_message
             or diagnostics.target_tracking.presentation_message
@@ -370,12 +391,16 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             hand_observer.close()
             raise
         source = LatestFrameCamera(camera)
+        fixture_recorder: _DevelopmentFixtureRecorder | None = None
         try:
+            fixture_recorder = _create_fixture_recorder(configuration, source)
             initial_frame = source.read(timeout_seconds=2.0)
             if initial_frame is None:
                 raise CameraError("camera returned no frame within 2 seconds")
             display = OpenCVCameraSessionDisplay()
         except Exception:
+            if fixture_recorder is not None:
+                fixture_recorder.abort()
             source.close()
             target_acquisition.close()
             target_tracking.close()
@@ -395,6 +420,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             hand_observer=hand_observer,
             target_acquisition=target_acquisition,
             target_tracking=target_tracking,
+            _fixture_recorder=fixture_recorder,
         ).run(initial_frame=initial_frame)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Camera session failed: {error}", file=sys.stderr)
@@ -436,12 +462,33 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
     )
     if configuration.report_path is not None:
         print(f"Report: {configuration.report_path.resolve()}")
+    if configuration.fixture_recording_directory is not None:
+        print(f"Development fixture: {configuration.fixture_recording_directory.resolve()}")
     print(f"Session state: {result.session_state.value}")
     return 0
 
 
 def _resolution(resolution: tuple[int, int]) -> str:
     return f"{resolution[0]}x{resolution[1]}"
+
+
+def _create_fixture_recorder(
+    configuration: CameraSessionConfig,
+    source: LatestFrameCamera,
+) -> _DevelopmentFixtureRecorder | None:
+    directory = configuration.fixture_recording_directory
+    if directory is None:
+        return None
+    return _DevelopmentFixtureRecorder(
+        directory,
+        session_metadata={
+            "camera_id": configuration.camera_id,
+            "requested_resolution": [configuration.width, configuration.height],
+            "capture_resolution": list(source.capture_resolution),
+            "canonical_resolution": list(source.canonical_resolution),
+            "tracker_inference_resolution": configuration.tracker_inference_resolution,
+        },
+    )
 
 
 def render_camera_frame(
@@ -470,7 +517,33 @@ def render_camera_frame(
         _draw_vanish_debug(rendered, diagnostics.vanish)
     if debug and diagnostics.hand_debug_observation is not None:
         _draw_hand_debug_panel(rendered, diagnostics.hand_debug_observation)
+    _draw_fixture_recording_indicator(rendered, diagnostics.fixture_recording_directory)
     return rendered
+
+
+def fixture_recording_indicator(directory: Path | None) -> str | None:
+    """Return the persistent audience-facing marker for an explicit private recording."""
+
+    if directory is None:
+        return None
+    return "RECORDING DEVELOPMENT FIXTURE"
+
+
+def _draw_fixture_recording_indicator(image: NDArray[np.uint8], directory: Path | None) -> None:
+    indicator = fixture_recording_indicator(directory)
+    if indicator is None:
+        return
+    cv2.rectangle(image, (12, 12), (500, 50), (0, 0, 180), -1)
+    cv2.putText(
+        image,
+        indicator,
+        (24, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
 
 
 def _draw_acquisition_debug(

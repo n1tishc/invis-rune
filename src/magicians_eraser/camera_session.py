@@ -16,6 +16,7 @@ from magicians_eraser.calibration import (
     CalibrationView,
     CleanPlate,
     CleanPlateCalibration,
+    CleanPlateCaptured,
     SessionState,
 )
 from magicians_eraser.hand_observation import (
@@ -35,6 +36,7 @@ from magicians_eraser.lasso import (
     LassoView,
 )
 from magicians_eraser.live_io import LatestValueSlot, PeakProcessMemory
+from magicians_eraser.recording import _DevelopmentFixtureRecorder
 from magicians_eraser.target_acquisition import (
     NullTargetMaskAcquisition,
     TargetAcquirer,
@@ -106,6 +108,7 @@ class CameraSessionConfig:
     tracker_device: str = "mps"
     tracker_inference_resolution: int = 1024
     report_path: Path | None = None
+    fixture_recording_directory: Path | None = None
 
     def __post_init__(self) -> None:
         if self.camera_id < 0:
@@ -153,6 +156,7 @@ class ProcessMemory(Protocol):
 @dataclass(frozen=True)
 class DisplayDiagnostics:
     configuration: CameraSessionConfig
+    fixture_recording_directory: Path | None
     capture_resolution: tuple[int, int]
     canonical_resolution: tuple[int, int]
     dropped_capture_frames: int
@@ -358,6 +362,7 @@ class _SessionMetrics:
         vanish: VanishView,
         composition_ms: float,
         memory: ProcessMemory,
+        fixture_recording_directory: Path | None,
     ) -> DisplayDiagnostics:
         end_to_end_ms = (presented_at_ns - processed.frame.captured_at_ns) / 1_000_000
         display_interval_ms = 0.0
@@ -378,6 +383,7 @@ class _SessionMetrics:
         )
         return DisplayDiagnostics(
             configuration=runtime.configuration,
+            fixture_recording_directory=fixture_recording_directory,
             capture_resolution=runtime.capture_resolution,
             canonical_resolution=runtime.canonical_resolution,
             dropped_capture_frames=runtime.dropped_capture_frames,
@@ -490,6 +496,7 @@ class CameraSession:
         target_tracking: TargetTrackingCoordinator | None = None,
         vanish: VanishCoordinatorProtocol | None = None,
         memory: ProcessMemory | None = None,
+        _fixture_recorder: _DevelopmentFixtureRecorder | None = None,
     ) -> None:
         self._configuration = configuration
         self._source = source
@@ -504,8 +511,10 @@ class CameraSession:
         self._target_tracking = target_tracking or NullTargetTracking(configuration.target_tracking)
         self._vanish = vanish or VanishCoordinator(configuration.vanish)
         self._memory = memory or PeakProcessMemory()
+        self._fixture_recorder = _fixture_recorder
 
     def run(self, *, initial_frame: FramePacket | None = None) -> CameraSessionResult:
+        recorder = self._fixture_recorder
         processing_input: LatestValueSlot[FramePacket] = LatestValueSlot()
         display_output: LatestValueSlot[ProcessedFrame | _ProcessingFailure] = LatestValueSlot()
         worker = threading.Thread(
@@ -520,6 +529,7 @@ class CameraSession:
         handled_lasso_event_count = 0
         handled_acquisition_event_count = 0
         handled_vanish_event_count = 0
+        handled_calibration_event_count = 0
         last_presented_tracking_result: tuple[int, int] | None = None
         pending_acquisition_frames: dict[int, FramePacket] = {}
         metrics = _SessionMetrics()
@@ -531,14 +541,20 @@ class CameraSession:
             self._configuration.lasso,
             canonical_resolution=self._source.canonical_resolution,
         )
-        if initial_frame is not None:
-            metrics.observe_capture(initial_frame)
-            self._hand_observer.submit(initial_frame)
-            processing_input.publish(initial_frame)
+        completed = False
         try:
+            if initial_frame is not None:
+                metrics.observe_capture(initial_frame)
+                self._hand_observer.submit(initial_frame)
+                processing_input.publish(initial_frame)
+                if recorder is not None:
+                    recorder.record_frame(initial_frame)
             while True:
                 command = self._display.poll()
+                if recorder is not None and command is not CameraCommand.CONTINUE:
+                    recorder.record_command(command.value, issued_at_ns=self._clock())
                 if command is CameraCommand.QUIT:
+                    completed = True
                     break
                 if command is CameraCommand.CAPTURE_CLEAN_PLATE:
                     calibration.request_capture()
@@ -561,7 +577,17 @@ class CameraSession:
                     calibration.observe(frame)
                     self._hand_observer.submit(frame)
                     processing_input.publish(frame)
+                    if recorder is not None:
+                        recorder.record_frame(frame)
                 calibration.raise_if_failed()
+                calibration_events = calibration.events
+                for calibration_event in calibration_events[handled_calibration_event_count:]:
+                    if recorder is not None and isinstance(calibration_event, CleanPlateCaptured):
+                        recorder.record_clean_plate(
+                            calibration_event.clean_plate.pixels,
+                            accepted_at_ns=calibration.view.calibrated_at_ns or self._clock(),
+                        )
+                handled_calibration_event_count = len(calibration_events)
                 self._hand_observer.raise_if_failed()
                 latest_hand_observation = self._hand_observer.latest
                 if latest_hand_observation is not None and (
@@ -696,6 +722,7 @@ class CameraSession:
                     vanish=self._vanish.view,
                     composition_ms=composition_ms,
                     memory=self._memory,
+                    fixture_recording_directory=(None if recorder is None else recorder.directory),
                 )
                 self._display.show(outcome, diagnostics, debug=debug)
                 displayed_frames += 1
@@ -723,6 +750,21 @@ class CameraSession:
             self._target_acquisition.close()
             self._display.close()
             calibration.close()
+            if recorder is not None:
+                for calibration_event in calibration.events[handled_calibration_event_count:]:
+                    if isinstance(calibration_event, CleanPlateCaptured):
+                        recorder.record_clean_plate(
+                            calibration_event.clean_plate.pixels,
+                            accepted_at_ns=calibration.view.calibrated_at_ns or self._clock(),
+                        )
+                if completed:
+                    try:
+                        recorder.close()
+                    except BaseException:
+                        recorder.abort()
+                        raise
+                else:
+                    recorder.abort()
         return metrics.result(
             displayed_frames=displayed_frames,
             runtime=self._runtime_snapshot(processing_input, display_output),

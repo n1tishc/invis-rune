@@ -1,7 +1,7 @@
-# Manual acceptance tests through Ticket 15
+# Manual acceptance tests through Ticket 16
 
 Use this checklist on the supported Apple Silicon Mac before proceeding beyond
-Ticket 15. It covers behavior that automated tests cannot establish reliably: the
+Ticket 16. It covers behavior that automated tests cannot establish reliably: the
 physical camera, native window, perceived mirroring and latency, calibration and
 gesture feedback, and the visual quality of the live illusion.
 
@@ -431,9 +431,42 @@ Pass when:
   report and time of onset; the report is evidence, not a claim that an unmeasured M2
   has passed the gate.
 
+### M20 — Record a private development fixture deliberately
+
+1. Confirm that `local-recordings/` is ignored by Git with `git check-ignore -v
+   local-recordings/fixture-check`.
+2. Start a fresh session with
+   `.venv/bin/run-camera --camera 0 --record-fixture local-recordings/manual-ticket-16`.
+   Do not use a directory that already exists.
+3. Before calibration, toggle Debug Mode once. Verify that the red `RECORDING
+   DEVELOPMENT FIXTURE` banner stays visible in Presentation Mode and Debug Mode.
+4. Capture an accepted Clean Plate, then make a few normal camera movements, issue a
+   Reset, capture a second accepted Clean Plate, and quit normally with `q`.
+5. Inspect `local-recordings/manual-ticket-16/development-recording.json`. Check that
+   the listed raw PNG frames open, their frame IDs and `captured_at_ns` values increase,
+   command timings include Capture, Reset, and Quit, and two Clean Plate PNG files are
+   listed. Confirm there are no masks or rendered-video files.
+6. Start and quit a normal `.venv/bin/run-camera --camera 0` session separately.
+   Confirm it creates no new directory or camera-image file under `local-recordings/`.
+7. Attempt a curation command without `--confirm-consent`; it must fail without a
+   destination. Only for a fixture that has the required consent, repeat with
+   `--confirm-consent` and a fresh local destination; it must copy only then.
+
+Pass when:
+
+- Fixture recording never starts unless the explicit `--record-fixture` option is
+  given, and its presentation/debug indicator remains visible for the full session.
+- A clean quit produces timestamped raw inputs, each accepted Clean Plate, and only
+  the metadata needed for replay in the chosen Git-ignored local directory. Recording
+  never uploads or synchronizes data.
+- Reports remain opt-in and numerical-only unless fixture recording was independently
+  requested. Ordinary launch, calibration, Reset, Vanish, Reveal, Tracking Loss, and
+  quit produce no imagery files.
+- Shared-fixture curation is impossible without the distinct consent-confirmed command.
+
 ## Go/no-go decision
 
-Proceed beyond Ticket 15 when M01–M19 pass and the automated baseline is green. Log
+Proceed beyond Ticket 16 when M01–M20 pass and the automated baseline is green. Log
 any failure with its test ID, terminal output, a photo/screenshot if useful, and Debug
 Mode measurements.
 
