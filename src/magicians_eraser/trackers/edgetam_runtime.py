@@ -69,22 +69,12 @@ class PyTorchEdgeTAMRuntime:
         return cls(predictor, inference_state, device)
 
     def propose(self, frame_bgr: NDArray[np.uint8], prompt: TargetPrompt) -> list[BackendCandidate]:
-        predictor = self._require_predictor()
-        image_predictor = SAM2ImagePredictor(predictor)
-        rgb = np.ascontiguousarray(frame_bgr[:, :, ::-1])
-        with torch.inference_mode(), _autocast(self._device):
-            image_predictor.set_image(rgb)
-            masks, scores, _ = image_predictor.predict(
-                point_coords=prompt.points_xy,
-                point_labels=prompt.point_labels,
-                box=prompt.box_xyxy,
-                multimask_output=True,
-            )
-        image_predictor.reset_predictor()
-        return [
-            BackendCandidate(np.asarray(mask, dtype=np.float32), float(score))
-            for mask, score in zip(masks, scores, strict=True)
-        ]
+        return _propose_candidates(
+            self._require_predictor(),
+            self._device,
+            frame_bgr,
+            prompt,
+        )
 
     def initialize(self, target_id: TargetId, mask: NDArray[np.bool_]) -> BackendMask:
         predictor, inference_state = self._require_session()
@@ -168,6 +158,29 @@ def _unpack_mask(
         np.asarray(logits, dtype=np.float32),
         quality,
     )
+
+
+def _propose_candidates(
+    predictor: Any,
+    device: torch.device,
+    frame_bgr: NDArray[np.uint8],
+    prompt: TargetPrompt,
+) -> list[BackendCandidate]:
+    image_predictor = SAM2ImagePredictor(predictor)
+    rgb = np.ascontiguousarray(frame_bgr[:, :, ::-1])
+    with torch.inference_mode(), _autocast(device):
+        image_predictor.set_image(rgb)
+        masks, scores, _ = image_predictor.predict(
+            point_coords=prompt.points_xy,
+            point_labels=prompt.point_labels,
+            box=prompt.box_xyxy,
+            multimask_output=True,
+        )
+    image_predictor.reset_predictor()
+    return [
+        BackendCandidate(np.asarray(mask, dtype=np.float32), float(score))
+        for mask, score in zip(masks, scores, strict=True)
+    ]
 
 
 def _select_device(requested: str) -> torch.device:

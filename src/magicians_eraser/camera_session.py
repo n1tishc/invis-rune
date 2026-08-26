@@ -26,6 +26,7 @@ from magicians_eraser.hand_observation import (
 )
 from magicians_eraser.lasso import (
     LassoCancellationReason,
+    LassoCompleted,
     LassoConfig,
     LassoController,
     LassoEvent,
@@ -33,7 +34,19 @@ from magicians_eraser.lasso import (
     LassoView,
 )
 from magicians_eraser.live_io import LatestValueSlot
+from magicians_eraser.target_acquisition import (
+    NullTargetMaskAcquisition,
+    TargetAcquirer,
+    TargetAcquisitionConfig,
+    TargetAcquisitionEvent,
+    TargetAcquisitionPhase,
+    TargetAcquisitionView,
+    visible_hand_mask,
+)
 from magicians_eraser.temporal import FramePacket
+from magicians_eraser.trackers.edgetam import DEFAULT_CHECKPOINT, DEFAULT_CONFIG
+
+MAX_PENDING_ACQUISITION_FRAMES = 64
 
 
 class CameraCommand(Enum):
@@ -64,7 +77,12 @@ class CameraSessionConfig:
     presentation: PresentationConfig = field(default_factory=PresentationConfig)
     hand_observation: HandObservationConfig = field(default_factory=HandObservationConfig)
     lasso: LassoConfig = field(default_factory=LassoConfig)
+    target_acquisition: TargetAcquisitionConfig = field(default_factory=TargetAcquisitionConfig)
     hand_model_path: Path = DEFAULT_HAND_MODEL_PATH
+    tracker_checkpoint_path: Path = DEFAULT_CHECKPOINT
+    tracker_config_path: Path = DEFAULT_CONFIG
+    tracker_device: str = "mps"
+    tracker_inference_resolution: int = 1024
 
     def __post_init__(self) -> None:
         if self.camera_id < 0:
@@ -73,6 +91,10 @@ class CameraSessionConfig:
             raise ValueError("v1 camera sessions require 1280x720 canonical output")
         if self.handoff_poll_seconds <= 0:
             raise ValueError("handoff polling interval must be positive")
+        if self.tracker_device != "mps":
+            raise ValueError("v1 live Target acquisition requires the tested MPS device")
+        if self.tracker_inference_resolution not in {256, 512, 768, 1024}:
+            raise ValueError("unsupported live tracker inference resolution")
 
 
 @dataclass(frozen=True)
@@ -112,6 +134,9 @@ class DisplayDiagnostics:
             sampled_points=(),
         )
     )
+    target_acquisition: TargetAcquisitionView = field(
+        default_factory=lambda: NullTargetMaskAcquisition().view
+    )
 
 
 @dataclass(frozen=True)
@@ -132,6 +157,7 @@ class CameraSessionResult:
     dropped_hand_frames: int
     events: tuple[CalibrationEvent, ...]
     lasso_events: tuple[LassoEvent, ...]
+    target_acquisition_events: tuple[TargetAcquisitionEvent, ...]
 
 
 class CameraFrameSource(Protocol):
@@ -227,6 +253,7 @@ class _SessionMetrics:
         hand_debug_observation: HandObservation | None,
         dropped_hand_frames: int,
         lasso: LassoView,
+        target_acquisition: TargetAcquisitionView,
     ) -> DisplayDiagnostics:
         end_to_end_ms = (presented_at_ns - processed.frame.captured_at_ns) / 1_000_000
         display_interval_ms = 0.0
@@ -255,6 +282,7 @@ class _SessionMetrics:
             hand_debug_observation=hand_debug_observation,
             dropped_hand_frames=dropped_hand_frames,
             lasso=lasso,
+            target_acquisition=target_acquisition,
             presented_at_ns=presented_at_ns,
         )
 
@@ -267,6 +295,7 @@ class _SessionMetrics:
         hand_observation: HandObservation | None,
         dropped_hand_frames: int,
         lasso_events: tuple[LassoEvent, ...],
+        target_acquisition_events: tuple[TargetAcquisitionEvent, ...],
     ) -> CameraSessionResult:
         return CameraSessionResult(
             displayed_frames=displayed_frames,
@@ -285,6 +314,7 @@ class _SessionMetrics:
             dropped_hand_frames=dropped_hand_frames,
             events=calibration.events,
             lasso_events=lasso_events,
+            target_acquisition_events=target_acquisition_events,
         )
 
 
@@ -301,6 +331,7 @@ class CameraSession:
         clock: Callable[[], int] = time.monotonic_ns,
         calibration: CleanPlateCalibration | None = None,
         hand_observer: HandObserver | None = None,
+        target_acquisition: TargetAcquirer | None = None,
     ) -> None:
         self._configuration = configuration
         self._source = source
@@ -309,6 +340,9 @@ class CameraSession:
         self._clock = clock
         self._calibration = calibration
         self._hand_observer = hand_observer or NullHandObserver()
+        self._target_acquisition = target_acquisition or NullTargetMaskAcquisition(
+            configuration.target_acquisition
+        )
 
     def run(self, *, initial_frame: FramePacket | None = None) -> CameraSessionResult:
         processing_input: LatestValueSlot[FramePacket] = LatestValueSlot()
@@ -322,6 +356,8 @@ class CameraSession:
         debug = False
         displayed_frames = 0
         last_lasso_observation_frame_id: int | None = None
+        handled_lasso_event_count = 0
+        pending_acquisition_frames: dict[int, FramePacket] = {}
         metrics = _SessionMetrics()
         calibration = self._calibration or CleanPlateCalibration(
             self._configuration.calibration,
@@ -344,6 +380,8 @@ class CameraSession:
                     calibration.request_capture()
                 if command is CameraCommand.RESET_SESSION:
                     lasso.cancel(LassoCancellationReason.RESET, cancelled_at_ns=self._clock())
+                    self._target_acquisition.reset()
+                    pending_acquisition_frames.clear()
                     calibration.request_reset()
                 if command is CameraCommand.CANCEL_LASSO:
                     lasso.cancel(LassoCancellationReason.ESCAPE, cancelled_at_ns=self._clock())
@@ -364,8 +402,40 @@ class CameraSession:
                     or latest_hand_observation.source_frame_id > last_lasso_observation_frame_id
                 ):
                     last_lasso_observation_frame_id = latest_hand_observation.source_frame_id
-                    if calibration.view.target_selection_available:
+                    if (
+                        calibration.view.target_selection_available
+                        and self._target_acquisition.view.allows_lasso
+                    ):
                         lasso.observe(latest_hand_observation)
+                lasso_events = lasso.events
+                for event in lasso_events[handled_lasso_event_count:]:
+                    if isinstance(event, LassoCompleted):
+                        if self._target_acquisition.begin(event.candidate):
+                            pending_acquisition_frames.clear()
+                handled_lasso_event_count = len(lasso_events)
+                if frame is not None:
+                    pending_acquisition_frames[frame.frame_id] = frame
+                if self._target_acquisition.view.phase is TargetAcquisitionPhase.EVALUATING:
+                    while len(pending_acquisition_frames) > MAX_PENDING_ACQUISITION_FRAMES:
+                        del pending_acquisition_frames[min(pending_acquisition_frames)]
+                    for pending_frame_id, pending_frame in tuple(
+                        pending_acquisition_frames.items()
+                    ):
+                        hand_observation = self._hand_observer.observation_for(pending_frame_id)
+                        if hand_observation is None:
+                            continue
+                        del pending_acquisition_frames[pending_frame_id]
+                        self._target_acquisition.submit(
+                            pending_frame,
+                            visible_hand_mask(
+                                hand_observation,
+                                (pending_frame.bgr.shape[0], pending_frame.bgr.shape[1]),
+                                self._configuration.target_acquisition,
+                            ),
+                        )
+                else:
+                    pending_acquisition_frames.clear()
+                self._target_acquisition.raise_if_failed()
 
                 outcome = display_output.receive(self._configuration.handoff_poll_seconds)
                 if outcome is None:
@@ -383,6 +453,7 @@ class CameraSession:
                     hand_debug_observation=self._hand_observer.latest,
                     dropped_hand_frames=self._hand_observer.dropped_frames,
                     lasso=lasso.view,
+                    target_acquisition=self._target_acquisition.view,
                 )
                 self._display.show(outcome, diagnostics, debug=debug)
                 displayed_frames += 1
@@ -394,6 +465,7 @@ class CameraSession:
             display_output.close()
             self._processor.close()
             self._hand_observer.close()
+            self._target_acquisition.close()
             self._display.close()
             calibration.close()
         return metrics.result(
@@ -403,6 +475,7 @@ class CameraSession:
             hand_observation=self._hand_observer.latest,
             dropped_hand_frames=self._hand_observer.dropped_frames,
             lasso_events=lasso.events,
+            target_acquisition_events=self._target_acquisition.events,
         )
 
     def _runtime_snapshot(

@@ -9,14 +9,17 @@ from numpy.typing import NDArray
 
 from magicians_eraser.temporal import (
     FramePacket,
+    MaskCandidate,
     MaskResult,
     TargetId,
+    TargetPrompt,
     TemporalContractError,
     owned_binary_mask,
 )
 from magicians_eraser.trackers.edgetam import (
     DEFAULT_CHECKPOINT,
     DEFAULT_CONFIG,
+    BackendCandidate,
     BackendMask,
     SegmenterStateError,
     _canonical_mask,
@@ -24,6 +27,12 @@ from magicians_eraser.trackers.edgetam import (
 
 
 class IncrementalEdgeTAMRuntime(Protocol):
+    def propose(
+        self,
+        frame_bgr: NDArray[np.uint8],
+        prompt: TargetPrompt,
+    ) -> list[BackendCandidate]: ...
+
     def initialize(
         self,
         frame: FramePacket,
@@ -86,6 +95,16 @@ class EdgeTAMLiveSegmenter:
 
     def __exit__(self, *exception: object) -> None:
         self.close()
+
+    def propose(self, frame: FramePacket, prompt: TargetPrompt) -> list[MaskCandidate]:
+        self._ensure_open()
+        if self._target_id is not None:
+            raise SegmenterStateError("reset the active Target before requesting proposals")
+        shape = _frame_shape(frame)
+        return [
+            MaskCandidate(_canonical_mask(candidate.mask, shape), candidate.quality)
+            for candidate in self._runtime.propose(frame.bgr, prompt)
+        ]
 
     def initialize(
         self,

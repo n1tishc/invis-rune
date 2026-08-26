@@ -31,7 +31,20 @@ from magicians_eraser.lasso import (
     LassoRejectionReason,
     LassoStarted,
 )
-from magicians_eraser.temporal import FramePacket
+from magicians_eraser.target_acquisition import (
+    MaskRejectionReason,
+    TargetAcquisitionConfig,
+    TargetAcquisitionPhase,
+    TargetMaskAccepted,
+    TargetMaskAcquisition,
+    TargetMaskRejected,
+)
+from magicians_eraser.temporal import (
+    FramePacket,
+    MaskCandidate,
+    MaskResult,
+    TargetPrompt,
+)
 from tests.lasso_support import observed_hand as _hand
 
 
@@ -211,6 +224,183 @@ class LassoCoordinatorTests(unittest.TestCase):
         )
         self.assertFalse(any(isinstance(event, LassoCompleted) for event in result.lasso_events))
 
+    def test_valid_lasso_acquires_and_visibly_previews_a_stable_target_mask(self) -> None:
+        owner = HandIdentity(1)
+        target_mask = np.zeros((720, 1280), dtype=np.bool_)
+        target_mask[250:500, 400:800] = True
+        segmenter = _StableProposalSegmenter(target_mask)
+        acquisition = TargetMaskAcquisition(
+            segmenter,
+            TargetAcquisitionConfig(stability_frame_count=3),
+        )
+        display = _LassoDisplay(quit_after=7)
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                lasso=LassoConfig(
+                    sample_distance=0.05,
+                    minimum_duration_ms=20.0,
+                    minimum_path_length=0.5,
+                    minimum_area=0.05,
+                ),
+                target_acquisition=TargetAcquisitionConfig(stability_frame_count=3),
+            ),
+            source=_AcquisitionPacedSource(
+                tuple(_frame(index) for index in range(7)),
+                display,
+                segmenter,
+                acquisition,
+            ),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver(
+                {
+                    0: (_hand(owner, 0.2, 0.2, pinching=True),),
+                    1: (_hand(owner, 0.8, 0.2, pinching=True),),
+                    2: (_hand(owner, 0.8, 0.8, pinching=True),),
+                    3: (_hand(owner, 0.2, 0.8, pinching=False),),
+                }
+            ),
+            target_acquisition=acquisition,
+        ).run()
+
+        accepted = [
+            event
+            for event in result.target_acquisition_events
+            if isinstance(event, TargetMaskAccepted)
+        ]
+        self.assertEqual(len(accepted), 1)
+        self.assertGreaterEqual(segmenter.proposal_count, 3)
+        accepted_indices = [
+            index
+            for index, diagnostics in enumerate(display.diagnostics)
+            if diagnostics.target_acquisition.phase is TargetAcquisitionPhase.ACCEPTED
+        ]
+        self.assertTrue(accepted_indices)
+        self.assertTrue(display.rendered_frames[accepted_indices[0]].any())
+        self.assertTrue(segmenter.closed)
+
+    def test_rejected_mask_leaves_raw_view_and_allows_another_lasso(self) -> None:
+        owner = HandIdentity(1)
+        invalid_mask = np.zeros((720, 1280), dtype=np.bool_)
+        invalid_mask[:200, :300] = True
+        segmenter = _StableProposalSegmenter(invalid_mask)
+        acquisition = TargetMaskAcquisition(segmenter)
+        display = _LassoDisplay(quit_after=7)
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                lasso=LassoConfig(
+                    sample_distance=0.05,
+                    minimum_duration_ms=20.0,
+                    minimum_path_length=0.5,
+                    minimum_area=0.05,
+                ),
+            ),
+            source=_RejectionPacedSource(
+                tuple(_frame(index) for index in range(7)),
+                display,
+                acquisition,
+            ),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver(
+                {
+                    0: (_hand(owner, 0.2, 0.2, pinching=True),),
+                    1: (_hand(owner, 0.8, 0.2, pinching=True),),
+                    2: (_hand(owner, 0.8, 0.8, pinching=True),),
+                    3: (_hand(owner, 0.2, 0.8, pinching=False),),
+                    5: (_hand(owner, 0.3, 0.3, pinching=True),),
+                    6: (_hand(owner, 0.4, 0.3, pinching=True),),
+                }
+            ),
+            target_acquisition=acquisition,
+        ).run()
+
+        rejected = [
+            event
+            for event in result.target_acquisition_events
+            if isinstance(event, TargetMaskRejected)
+        ]
+        self.assertEqual(len(rejected), 1)
+        rejected_indices = [
+            index
+            for index, diagnostics in enumerate(display.diagnostics)
+            if diagnostics.target_acquisition.phase is TargetAcquisitionPhase.REJECTED
+        ]
+        self.assertTrue(rejected_indices)
+        rejected_index = rejected_indices[0]
+        self.assertFalse(display.rendered_frames[rejected_index].any())
+        self.assertEqual(
+            display.diagnostics[rejected_index].target_acquisition.presentation_message,
+            "Try the lasso again",
+        )
+        self.assertEqual(
+            sum(isinstance(event, LassoStarted) for event in result.lasso_events),
+            2,
+        )
+
+    def test_acquisition_uses_the_hand_observation_for_its_exact_proposal_frame(self) -> None:
+        owner = HandIdentity(1)
+        target_mask = np.zeros((720, 1280), dtype=np.bool_)
+        target_mask[350:370, 630:650] = True
+        acquisition_config = TargetAcquisitionConfig(
+            stability_frame_count=3,
+            minimum_relative_area=0.0001,
+        )
+        segmenter = _StableProposalSegmenter(target_mask)
+        acquisition = TargetMaskAcquisition(
+            segmenter,
+            acquisition_config,
+        )
+        display = _LassoDisplay(quit_after=9)
+        observer = _DelayedFrameBoundHandObserver(
+            {
+                0: (_hand(owner, 0.2, 0.2, pinching=True),),
+                1: (_hand(owner, 0.8, 0.2, pinching=True),),
+                2: (_hand(owner, 0.8, 0.8, pinching=True),),
+                3: (_hand(owner, 0.2, 0.8, pinching=False),),
+                4: (_hand(owner, 0.2, 0.8, pinching=False),),
+                5: (_hand(owner, 0.5, 0.5, pinching=False),),
+            },
+        )
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                lasso=LassoConfig(
+                    sample_distance=0.05,
+                    minimum_duration_ms=20.0,
+                    minimum_path_length=0.5,
+                    minimum_area=0.05,
+                ),
+                target_acquisition=acquisition_config,
+            ),
+            source=_DelayedAcquisitionPacedSource(
+                tuple(_frame(index) for index in range(9)),
+                display,
+                segmenter,
+                acquisition,
+            ),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            calibration=_ready_calibration(),
+            hand_observer=observer,
+            target_acquisition=acquisition,
+        ).run()
+
+        rejected = [
+            event
+            for event in result.target_acquisition_events
+            if isinstance(event, TargetMaskRejected)
+        ]
+        self.assertEqual(len(rejected), 1)
+        self.assertIn(MaskRejectionReason.HAND_OVERLAP, rejected[0].reasons)
+        self.assertFalse(
+            any(isinstance(event, TargetMaskAccepted) for event in result.target_acquisition_events)
+        )
+
 
 def _ready_calibration() -> CleanPlateCalibration:
     configuration = CalibrationConfig(
@@ -286,6 +476,29 @@ class _DelayedHandObserver(_ScriptedHandObserver):
         return None
 
 
+class _DelayedFrameBoundHandObserver(_ScriptedHandObserver):
+    def __init__(self, hands_by_frame: dict[int, tuple[ObservedHand, ...]]) -> None:
+        super().__init__(hands_by_frame)
+        self._submitted: list[FramePacket] = []
+
+    def submit(self, frame: FramePacket) -> None:
+        self._submitted.append(frame)
+        if len(self._submitted) < 2:
+            return
+        delayed = self._submitted[-2]
+        self.latest = HandObservation(
+            source_frame_id=delayed.frame_id,
+            source_captured_at_ns=delayed.captured_at_ns,
+            observed_at_ns=frame.captured_at_ns + 1_000_000,
+            hands=self._hands_by_frame.get(delayed.frame_id, ()),
+        )
+
+    def observation_for(self, frame_id: int) -> HandObservation | None:
+        if self.latest is not None and self.latest.source_frame_id == frame_id:
+            return self.latest
+        return None
+
+
 class _PacedSource:
     capture_resolution = (1280, 720)
     canonical_resolution = (1280, 720)
@@ -334,6 +547,74 @@ class _LassoDisplay:
         pass
 
 
+class _AcquisitionPacedSource(_PacedSource):
+    def __init__(
+        self,
+        frames: Sequence[FramePacket],
+        display: _LassoDisplay,
+        segmenter: _StableProposalSegmenter,
+        acquisition: TargetMaskAcquisition,
+    ) -> None:
+        super().__init__(frames, display)
+        self._segmenter = segmenter
+        self._acquisition = acquisition
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
+        if (
+            self._submitted >= 4
+            and self._acquisition.view.phase is TargetAcquisitionPhase.EVALUATING
+            and self._segmenter.proposal_count < self._submitted - 3
+        ):
+            return None
+        if (
+            self._submitted >= 6
+            and self._acquisition.view.phase is TargetAcquisitionPhase.EVALUATING
+        ):
+            return None
+        return super().read(timeout_seconds)
+
+
+class _RejectionPacedSource(_PacedSource):
+    def __init__(
+        self,
+        frames: Sequence[FramePacket],
+        display: _LassoDisplay,
+        acquisition: TargetMaskAcquisition,
+    ) -> None:
+        super().__init__(frames, display)
+        self._acquisition = acquisition
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
+        if (
+            self._submitted >= 4
+            and self._acquisition.view.phase is TargetAcquisitionPhase.EVALUATING
+        ):
+            return None
+        return super().read(timeout_seconds)
+
+
+class _DelayedAcquisitionPacedSource(_PacedSource):
+    def __init__(
+        self,
+        frames: Sequence[FramePacket],
+        display: _LassoDisplay,
+        segmenter: _StableProposalSegmenter,
+        acquisition: TargetMaskAcquisition,
+    ) -> None:
+        super().__init__(frames, display)
+        self._segmenter = segmenter
+        self._acquisition = acquisition
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
+        if (
+            self._submitted >= 6
+            and self._acquisition.view.phase is TargetAcquisitionPhase.EVALUATING
+            and self._segmenter.proposal_count < (2 if self._submitted >= 7 else 1)
+        ):
+            return None
+        return super().read(timeout_seconds)
+
+
 class _EscapeDisplay(_LassoDisplay):
     def __init__(self) -> None:
         super().__init__(quit_after=2)
@@ -344,6 +625,35 @@ class _EscapeDisplay(_LassoDisplay):
             self._cancelled = True
             return CameraCommand.CANCEL_LASSO
         return super().poll()
+
+
+class _StableProposalSegmenter:
+    def __init__(self, mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]]) -> None:
+        self._mask = mask
+        self.proposal_count = 0
+        self.closed = False
+
+    def propose(self, frame: FramePacket, prompt: TargetPrompt) -> list[MaskCandidate]:
+        del frame, prompt
+        self.proposal_count += 1
+        return [MaskCandidate(self._mask, 0.9)]
+
+    def initialize(
+        self,
+        frame: FramePacket,
+        target_id: str,
+        initial_mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+    ) -> MaskResult:
+        raise AssertionError("Ticket 09 must not initialize temporal tracking")
+
+    def track(self, frame: FramePacket) -> MaskResult:
+        raise AssertionError("Ticket 09 must not track a Target")
+
+    def reset(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
 
 
 if __name__ == "__main__":

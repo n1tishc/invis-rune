@@ -10,6 +10,12 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from magicians_eraser.assets import (
+    DEFAULT_MANIFEST,
+    DEFAULT_MODEL_DIRECTORY,
+    load_backend,
+    preflight_backend,
+)
 from magicians_eraser.calibration import (
     CalibrationPhase,
     CalibrationRejectionReason,
@@ -30,6 +36,11 @@ from magicians_eraser.hand_observation import (
 from magicians_eraser.lasso import NormalizedPoint
 from magicians_eraser.live_io import CameraError, LatestFrameCamera, OpenCVCamera
 from magicians_eraser.runtime import verify_runtime
+from magicians_eraser.target_acquisition import (
+    TargetAcquisitionView,
+    TargetMaskAcquisition,
+)
+from magicians_eraser.trackers.edgetam_live import EdgeTAMLiveSegmenter
 
 
 def parse_camera_session_config(arguments: Sequence[str] | None = None) -> CameraSessionConfig:
@@ -43,12 +54,20 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
         default=CameraSessionConfig().hand_model_path,
         help="local MediaPipe Hand Landmarker task",
     )
+    parser.add_argument(
+        "--inference-resolution",
+        type=int,
+        choices=(256, 512, 768, 1024),
+        default=1024,
+        help="tested EdgeTAM acquisition resolution",
+    )
     options = parser.parse_args(arguments)
     return CameraSessionConfig(
         camera_id=options.camera,
         width=options.width,
         height=options.height,
         hand_model_path=options.hand_model,
+        tracker_inference_resolution=options.inference_resolution,
     )
 
 
@@ -143,6 +162,30 @@ class OpenCVCameraSessionDisplay:
                     f"length={geometry.path_length:.3f} area={geometry.area:.4f} "
                     f"valid={int(geometry.geometrically_valid)}"
                 )
+            acquisition = diagnostics.target_acquisition
+            lines.append(
+                f"acquisition={acquisition.phase.value} "
+                f"frames={acquisition.evaluated_frames}/"
+                f"{acquisition.configuration.stability_frame_count} "
+                f"drops={acquisition.dropped_frames}"
+            )
+            lines.append(
+                "mask thresholds "
+                f"containment>={acquisition.configuration.minimum_lasso_containment:.2f} "
+                f"area={acquisition.configuration.minimum_relative_area:.2f}-"
+                f"{acquisition.configuration.maximum_relative_area:.2f} "
+                f"hand<={acquisition.configuration.maximum_hand_overlap:.2f}"
+            )
+            if acquisition.stability is not None:
+                lines.append(
+                    f"mask stability iou={acquisition.stability.minimum_iou:.2f} "
+                    f"centroid shift={acquisition.stability.maximum_centroid_shift:.3f}"
+                )
+            if acquisition.rejection_reasons:
+                lines.append(
+                    "mask rejected: "
+                    + ", ".join(reason.value for reason in acquisition.rejection_reasons)
+                )
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,
@@ -155,7 +198,9 @@ class OpenCVCameraSessionDisplay:
                     cv2.LINE_AA,
                 )
         presentation_message = (
-            diagnostics.lasso.presentation_message or calibration_presentation_message(diagnostics)
+            diagnostics.target_acquisition.presentation_message
+            or diagnostics.lasso.presentation_message
+            or calibration_presentation_message(diagnostics)
         )
         if presentation_message:
             cv2.putText(
@@ -199,10 +244,31 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
     try:
         configuration = parse_camera_session_config(arguments)
         verify_runtime()
+        backend = load_backend(DEFAULT_MANIFEST, "edgetam")
+        if preflight_backend(
+            backend,
+            DEFAULT_MODEL_DIRECTORY,
+            manifest_path=DEFAULT_MANIFEST,
+        ):
+            raise RuntimeError("EdgeTAM and hand assets failed preflight")
         hand_observer = MediaPipeHandObserver.open(
             configuration.hand_model_path,
             configuration.hand_observation,
         )
+        try:
+            segmenter = EdgeTAMLiveSegmenter.load(
+                checkpoint_path=configuration.tracker_checkpoint_path,
+                config_path=configuration.tracker_config_path,
+                device=configuration.tracker_device,
+                inference_resolution=configuration.tracker_inference_resolution,
+            )
+            target_acquisition = TargetMaskAcquisition(
+                segmenter,
+                configuration.target_acquisition,
+            )
+        except Exception:
+            hand_observer.close()
+            raise
         try:
             camera = OpenCVCamera.open(
                 configuration.camera_id,
@@ -210,6 +276,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
                 height=configuration.height,
             )
         except Exception:
+            target_acquisition.close()
             hand_observer.close()
             raise
         source = LatestFrameCamera(camera)
@@ -220,6 +287,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             display = OpenCVCameraSessionDisplay()
         except Exception:
             source.close()
+            target_acquisition.close()
             hand_observer.close()
             raise
         print(
@@ -234,6 +302,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             processor=IdentityFrameProcessor(),
             display=display,
             hand_observer=hand_observer,
+            target_acquisition=target_acquisition,
         ).run(initial_frame=initial_frame)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Camera session failed: {error}", file=sys.stderr)
@@ -274,9 +343,54 @@ def render_camera_frame(
     else:
         rendered = frame.frame.bgr.copy()
     _draw_lasso_trail(rendered, diagnostics.lasso.sampled_points)
+    if diagnostics.target_acquisition.accepted_mask is not None:
+        _blend_mask(rendered, diagnostics.target_acquisition.accepted_mask, (0, 255, 0), 0.30)
+    if debug:
+        _draw_acquisition_debug(rendered, diagnostics.target_acquisition)
     if debug and diagnostics.hand_debug_observation is not None:
         _draw_hand_debug_panel(rendered, diagnostics.hand_debug_observation)
     return rendered
+
+
+def _draw_acquisition_debug(
+    image: NDArray[np.uint8],
+    acquisition: TargetAcquisitionView,
+) -> None:
+    prompt = acquisition.prompt
+    if prompt is not None:
+        _draw_mask_outline(image, prompt.allowed_region, (255, 180, 0))
+        points = prompt.segmenter_prompt.points_xy.astype(np.int32)
+        labels = prompt.segmenter_prompt.point_labels
+        for point, label in zip(points, labels, strict=True):
+            color = (0, 255, 0) if label == 1 else (0, 0, 255)
+            cv2.circle(image, tuple(point), 5, color, -1, cv2.LINE_AA)
+    if acquisition.candidate_mask is not None:
+        _draw_mask_outline(image, acquisition.candidate_mask, (255, 0, 255))
+
+
+def _blend_mask(
+    image: NDArray[np.uint8],
+    mask: NDArray[np.bool_],
+    color: tuple[int, int, int],
+    alpha: float,
+) -> None:
+    overlay = image.copy()
+    overlay[mask] = color
+    cv2.addWeighted(overlay, alpha, image, 1.0 - alpha, 0.0, dst=image)
+    _draw_mask_outline(image, mask, color)
+
+
+def _draw_mask_outline(
+    image: NDArray[np.uint8],
+    mask: NDArray[np.bool_],
+    color: tuple[int, int, int],
+) -> None:
+    contours, _ = cv2.findContours(
+        mask.astype(np.uint8),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    cv2.drawContours(image, contours, -1, color, 2, cv2.LINE_AA)
 
 
 def _draw_lasso_trail(

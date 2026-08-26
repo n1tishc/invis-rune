@@ -21,8 +21,8 @@ from magicians_eraser.qualification import (
     QualificationEnvironment,
     write_qualification_report,
 )
-from magicians_eraser.temporal import FramePacket, MaskResult
-from magicians_eraser.trackers.edgetam import BackendMask
+from magicians_eraser.temporal import FramePacket, MaskResult, TargetPrompt
+from magicians_eraser.trackers.edgetam import BackendCandidate, BackendMask
 from magicians_eraser.trackers.edgetam_live import EdgeTAMLiveSegmenter
 
 
@@ -125,10 +125,19 @@ class LiveQualificationTests(unittest.TestCase):
         initial_mask = _target_mask(0)
 
         segmenter = EdgeTAMLiveSegmenter(runtime)
+        proposed = segmenter.propose(
+            frames[0],
+            TargetPrompt(
+                points_xy=np.array([[1.0, 1.0]], dtype=np.float32),
+                point_labels=np.array([1], dtype=np.int8),
+            ),
+        )
         initialized = segmenter.initialize(frames[0], "target-book", initial_mask)
         moved = segmenter.track(frames[1])
         moved_again = segmenter.track(frames[2])
 
+        self.assertTrue(proposed[0].mask[:, :2].all())
+        self.assertEqual(proposed[0].backend_score, 0.8)
         self.assertTrue(initialized.mask[:, :2].all())
         self.assertTrue(moved.mask[:, 2:4].all())
         self.assertTrue(moved_again.mask[:, 4:].all())
@@ -407,6 +416,14 @@ class _ScriptedIncrementalRuntime:
         self.received_frame_ids: list[int] = []
         self.received_frames: list[NDArray[np.uint8]] = []
         self.closed = False
+
+    def propose(
+        self,
+        frame_bgr: NDArray[np.uint8],
+        prompt: TargetPrompt,
+    ) -> list[BackendCandidate]:
+        del frame_bgr, prompt
+        return [BackendCandidate(self._masks[0], 0.8)]
 
     def initialize(
         self,

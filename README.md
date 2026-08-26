@@ -10,7 +10,9 @@ foundation used by the remaining interaction slices. Ticket 05 adds explicit,
 motion-validated Clean Plate calibration before Target interaction can begin. Ticket
 06 adds explicit Reset and reliable recalibration after the Calibrated Scene changes.
 Ticket 07 adds asynchronous, palm-relative observation of up to two performer hands.
-Ticket 08 adds a validated, single-owner Controlling Hand Lasso interaction.
+Ticket 08 adds a validated, single-owner Controlling Hand Lasso interaction. Ticket
+09 turns that Lasso into segmentation prompts and accepts only a safe, stable,
+pixel-accurate Target mask.
 
 ## Prepare the pinned environment
 
@@ -100,9 +102,21 @@ short, tiny, and self-intersecting traces are rejected with retry feedback. Debu
 adds Lasso ownership, sampled-point count, measured duration/path length/area, geometric
 validity, configured thresholds, and rejection or cancellation reason.
 
-Successful release produces a timestamped, source-frame-bound 1280 × 720 polygon mask
-for the next acquisition stage. Ticket 08 does not use that polygon as an erasure mask,
-segment the Target, or trigger Vanish or Reveal.
+After a valid release, remove both hands from the Target and keep the Target still while
+the application evaluates several current frames. The Lasso supplies a tight box,
+deep-interior positive prompts, immediate-outside negative prompts, and an allowed
+region to EdgeTAM. A safe, stable result shows `Target acquired` and previews the
+accepted Target pixels with a translucent green overlay. If containment, area,
+frame-edge contact, connected components, hand overlap, or stability is unsafe, the
+live object remains fully visible and `Try the lasso again` invites a fresh trace.
+No polygon, box, or other synthetic mask is substituted for a rejected result.
+
+Debug Mode additionally shows the Lasso allowed-region outline, prompt points,
+candidate and accepted mask outlines, stability evidence, acquisition frame/drop
+counts, thresholds, and rejection reasons. Startup verifies and loads the checksummed
+local EdgeTAM checkpoint on MPS; `--inference-resolution` can select 256, 512, 768, or
+1024 (the default). Ticket 09 stops after validated-mask preview: it does not yet
+initialize temporal tracking, erase the Target, or implement Vanish or Reveal.
 Use `--hand-model /path/to/hand_landmarker.task` only to select another local copy of
 the same pinned, checksummed task asset.
 

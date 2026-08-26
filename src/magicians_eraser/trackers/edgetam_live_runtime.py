@@ -13,9 +13,13 @@ from hydra.utils import instantiate
 from numpy.typing import NDArray
 from omegaconf import DictConfig, OmegaConf
 
-from magicians_eraser.temporal import FramePacket, TargetId
-from magicians_eraser.trackers.edgetam import BackendMask
-from magicians_eraser.trackers.edgetam_runtime import EdgeTAMRuntimeError, _unpack_mask
+from magicians_eraser.temporal import FramePacket, TargetId, TargetPrompt
+from magicians_eraser.trackers.edgetam import BackendCandidate, BackendMask
+from magicians_eraser.trackers.edgetam_runtime import (
+    EdgeTAMRuntimeError,
+    _propose_candidates,
+    _unpack_mask,
+)
 
 RGB_MEAN: torch.Tensor = torch.tensor((0.485, 0.456, 0.406), dtype=torch.float32)[:, None, None]
 RGB_STD: torch.Tensor = torch.tensor((0.229, 0.224, 0.225), dtype=torch.float32)[:, None, None]
@@ -97,6 +101,20 @@ class PyTorchEdgeTAMLiveRuntime:
         self._state = state
         self._target_id = target_id
         return _unpack_mask(raw, target_id, quality=None)
+
+    def propose(
+        self,
+        frame_bgr: NDArray[np.uint8],
+        prompt: TargetPrompt,
+    ) -> list[BackendCandidate]:
+        if self._state is not None:
+            raise EdgeTAMRuntimeError("reset live state before requesting proposals")
+        return _propose_candidates(
+            self._require_predictor(),
+            self._device,
+            frame_bgr,
+            prompt,
+        )
 
     def track(self, frame: FramePacket, frame_index: int) -> BackendMask:
         predictor, state, target_id = self._require_session()
