@@ -287,13 +287,7 @@ def _draw_lasso_trail(
         return
     height, width = image.shape[:2]
     pixels = np.array(
-        [
-            (
-                min(width - 1, max(0, round(point.x * (width - 1)))),
-                min(height - 1, max(0, round(point.y * (height - 1)))),
-            )
-            for point in points
-        ],
+        [point.to_pixel((width, height)) for point in points],
         dtype=np.int32,
     )
     if len(pixels) == 1:

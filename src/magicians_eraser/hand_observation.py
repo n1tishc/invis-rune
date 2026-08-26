@@ -17,6 +17,7 @@ from magicians_eraser.temporal import FramePacket
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_HAND_MODEL_PATH = PROJECT_ROOT / ".models" / "mediapipe" / "hand_landmarker.task"
+INDEX_FINGER_TIP_LANDMARK_INDEX = 8
 
 
 class Handedness(Enum):

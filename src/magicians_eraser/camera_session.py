@@ -321,6 +321,7 @@ class CameraSession:
         worker.start()
         debug = False
         displayed_frames = 0
+        last_lasso_observation_frame_id: int | None = None
         metrics = _SessionMetrics()
         calibration = self._calibration or CleanPlateCalibration(
             self._configuration.calibration,
@@ -357,6 +358,14 @@ class CameraSession:
                     processing_input.publish(frame)
                 calibration.raise_if_failed()
                 self._hand_observer.raise_if_failed()
+                latest_hand_observation = self._hand_observer.latest
+                if latest_hand_observation is not None and (
+                    last_lasso_observation_frame_id is None
+                    or latest_hand_observation.source_frame_id > last_lasso_observation_frame_id
+                ):
+                    last_lasso_observation_frame_id = latest_hand_observation.source_frame_id
+                    if calibration.view.target_selection_available:
+                        lasso.observe(latest_hand_observation)
 
                 outcome = display_output.receive(self._configuration.handoff_poll_seconds)
                 if outcome is None:
@@ -364,8 +373,6 @@ class CameraSession:
                 if isinstance(outcome, _ProcessingFailure):
                     raise RuntimeError("camera frame processor failed") from outcome.error
                 hand_observation = self._hand_observer.observation_for(outcome.frame.frame_id)
-                if calibration.view.target_selection_available and hand_observation is not None:
-                    lasso.observe(hand_observation)
                 diagnostics = metrics.diagnostics(
                     processed=outcome,
                     presented_at_ns=self._clock(),

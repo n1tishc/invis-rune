@@ -17,10 +17,8 @@ from magicians_eraser.camera_session import (
 )
 from magicians_eraser.camera_session_cli import OpenCVCameraSessionDisplay, render_camera_frame
 from magicians_eraser.hand_observation import (
-    Handedness,
     HandIdentity,
     HandObservation,
-    NormalizedLandmark,
     ObservedHand,
 )
 from magicians_eraser.lasso import (
@@ -28,11 +26,13 @@ from magicians_eraser.lasso import (
     LassoCancelled,
     LassoCompleted,
     LassoConfig,
+    LassoPhase,
     LassoRejected,
     LassoRejectionReason,
     LassoStarted,
 )
 from magicians_eraser.temporal import FramePacket
+from tests.lasso_support import observed_hand as _hand
 
 
 class LassoCoordinatorTests(unittest.TestCase):
@@ -105,6 +105,37 @@ class LassoCoordinatorTests(unittest.TestCase):
         self.assertTrue(any(item.lasso.sampled_points for item in display.diagnostics))
         self.assertTrue(any(rendered.any() for rendered in display.rendered_frames[:-1]))
 
+    def test_delayed_monotonic_hand_observations_still_complete_a_lasso(self) -> None:
+        owner = HandIdentity(1)
+        display = _LassoDisplay(quit_after=5)
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                lasso=LassoConfig(
+                    sample_distance=0.05,
+                    minimum_duration_ms=20.0,
+                    minimum_path_length=0.5,
+                    minimum_area=0.05,
+                ),
+            ),
+            source=_PacedSource(tuple(_frame(index) for index in range(5)), display),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            calibration=_ready_calibration(),
+            hand_observer=_DelayedHandObserver(
+                {
+                    0: (_hand(owner, 0.2, 0.2, pinching=True),),
+                    1: (_hand(owner, 0.8, 0.2, pinching=True),),
+                    2: (_hand(owner, 0.8, 0.8, pinching=True),),
+                    3: (_hand(owner, 0.2, 0.8, pinching=False),),
+                }
+            ),
+        ).run()
+
+        completed = [event for event in result.lasso_events if isinstance(event, LassoCompleted)]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0].candidate.completed_frame_id, 3)
+
     def test_invalid_lasso_reports_retry_feedback_without_a_candidate(self) -> None:
         owner = HandIdentity(1)
         display = _LassoDisplay(quit_after=4)
@@ -157,6 +188,7 @@ class LassoCoordinatorTests(unittest.TestCase):
         cancelled = [event for event in result.lasso_events if isinstance(event, LassoCancelled)]
         self.assertEqual(cancelled[-1].reason, LassoCancellationReason.ESCAPE)
         self.assertFalse(any(isinstance(event, LassoCompleted) for event in result.lasso_events))
+        self.assertEqual(display.diagnostics[-1].lasso.phase, LassoPhase.IDLE)
 
     def test_controlling_hand_loss_cancels_instead_of_completing(self) -> None:
         owner = HandIdentity(1)
@@ -203,26 +235,6 @@ def _frame(frame_id: int) -> FramePacket:
     )
 
 
-def _hand(
-    hand_id: HandIdentity,
-    x: float,
-    y: float,
-    *,
-    pinching: bool,
-) -> ObservedHand:
-    landmarks = [NormalizedLandmark(x, y, 0.0) for _ in range(21)]
-    landmarks[8] = NormalizedLandmark(x, y, 0.0)
-    return ObservedHand(
-        hand_id=hand_id,
-        handedness=Handedness.LEFT,
-        handedness_score=0.99,
-        landmarks=tuple(landmarks),
-        pinch_ratio=0.2 if pinching else 0.8,
-        pinching=pinching,
-        open_palm=False,
-    )
-
-
 class _ScriptedHandObserver:
     def __init__(self, hands_by_frame: dict[int, tuple[ObservedHand, ...]]) -> None:
         self._hands_by_frame = hands_by_frame
@@ -250,6 +262,28 @@ class _ScriptedHandObserver:
 
     def close(self) -> None:
         pass
+
+
+class _DelayedHandObserver(_ScriptedHandObserver):
+    def __init__(self, hands_by_frame: dict[int, tuple[ObservedHand, ...]]) -> None:
+        super().__init__(hands_by_frame)
+        self._submitted: list[FramePacket] = []
+
+    def submit(self, frame: FramePacket) -> None:
+        self._submitted.append(frame)
+        if len(self._submitted) < 2:
+            return
+        delayed = self._submitted[-2]
+        self.latest = HandObservation(
+            source_frame_id=delayed.frame_id,
+            source_captured_at_ns=delayed.captured_at_ns,
+            observed_at_ns=frame.captured_at_ns,
+            hands=self._hands_by_frame.get(delayed.frame_id, ()),
+        )
+
+    def observation_for(self, frame_id: int) -> HandObservation | None:
+        del frame_id
+        return None
 
 
 class _PacedSource:

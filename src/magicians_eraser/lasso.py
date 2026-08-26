@@ -8,7 +8,12 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from magicians_eraser.hand_observation import HandIdentity, HandObservation, ObservedHand
+from magicians_eraser.hand_observation import (
+    INDEX_FINGER_TIP_LANDMARK_INDEX,
+    HandIdentity,
+    HandObservation,
+    ObservedHand,
+)
 
 
 class LassoPhase(Enum):
@@ -33,6 +38,15 @@ class LassoCancellationReason(Enum):
 class NormalizedPoint:
     x: float
     y: float
+
+    def to_pixel(self, resolution: tuple[int, int]) -> tuple[int, int]:
+        width, height = resolution
+        if width <= 0 or height <= 0:
+            raise ValueError("point projection resolution must be positive")
+        return (
+            min(width - 1, max(0, round(self.x * (width - 1)))),
+            min(height - 1, max(0, round(self.y * (height - 1)))),
+        )
 
 
 @dataclass(frozen=True)
@@ -141,12 +155,14 @@ class LassoController:
         self._started_frame_id: int | None = None
         self._started_at_ns: int | None = None
         self._points: list[NormalizedPoint] = []
+        self._raw_points: list[NormalizedPoint] = []
         self._last_input_point: NormalizedPoint | None = None
         self._distance_to_next_sample = configuration.sample_distance
         self._events: list[LassoEvent] = []
         self._rejection_reason: LassoRejectionReason | None = None
         self._cancellation_reason: LassoCancellationReason | None = None
         self._geometry: LassoGeometry | None = None
+        self._awaiting_pinch_release = False
 
     @property
     def view(self) -> LassoView:
@@ -166,6 +182,10 @@ class LassoController:
 
     def observe(self, observation: HandObservation) -> None:
         if self._controlling_hand is None:
+            if self._awaiting_pinch_release:
+                if not any(hand.pinching for hand in observation.hands):
+                    self._awaiting_pinch_release = False
+                return
             starter = next((hand for hand in observation.hands if hand.pinching), None)
             if starter is not None:
                 self._start(starter, observation)
@@ -186,7 +206,7 @@ class LassoController:
             self._append_resampled(point)
             assert self._started_at_ns is not None
             self._geometry = _measure_geometry(
-                tuple(self._points),
+                tuple(self._raw_points),
                 started_at_ns=self._started_at_ns,
                 finished_at_ns=observation.source_captured_at_ns,
             )
@@ -199,6 +219,7 @@ class LassoController:
             return False
         self._events.append(LassoCancelled(self._controlling_hand, reason, cancelled_at_ns))
         self._cancellation_reason = reason
+        self._awaiting_pinch_release = True
         self._discard()
         return True
 
@@ -207,6 +228,7 @@ class LassoController:
         self._started_frame_id = observation.source_frame_id
         self._started_at_ns = observation.source_captured_at_ns
         self._points = [_index_tip(hand)]
+        self._raw_points = [self._points[0]]
         self._last_input_point = self._points[0]
         self._distance_to_next_sample = self._configuration.sample_distance
         self._rejection_reason = None
@@ -222,6 +244,8 @@ class LassoController:
 
     def _append_resampled(self, point: NormalizedPoint) -> None:
         assert self._last_input_point is not None
+        if _distance(self._raw_points[-1], point) > 1e-9:
+            self._raw_points.append(point)
         start = self._last_input_point
         distance = _distance(start, point)
         while distance + 1e-12 >= self._distance_to_next_sample:
@@ -249,7 +273,7 @@ class LassoController:
         assert self._started_at_ns is not None
         points = _close_points(tuple(self._points))
         geometry = _measure_geometry(
-            tuple(self._points),
+            tuple(self._raw_points),
             started_at_ns=self._started_at_ns,
             finished_at_ns=observation.source_captured_at_ns,
         )
@@ -266,13 +290,7 @@ class LassoController:
         if rejection_reason is None:
             mask = np.zeros((self._height, self._width), dtype=np.uint8)
             polygon = np.array(
-                [
-                    (
-                        min(self._width - 1, max(0, round(point.x * (self._width - 1)))),
-                        min(self._height - 1, max(0, round(point.y * (self._height - 1)))),
-                    )
-                    for point in points[:-1]
-                ],
+                [point.to_pixel((self._width, self._height)) for point in points[:-1]],
                 dtype=np.int32,
             )
             cv2.fillPoly(mask, (polygon,), 1)
@@ -306,12 +324,13 @@ class LassoController:
         self._started_frame_id = None
         self._started_at_ns = None
         self._points.clear()
+        self._raw_points.clear()
         self._last_input_point = None
         self._distance_to_next_sample = self._configuration.sample_distance
 
 
 def _index_tip(hand: ObservedHand) -> NormalizedPoint:
-    landmark = hand.landmarks[8]
+    landmark = hand.landmarks[INDEX_FINGER_TIP_LANDMARK_INDEX]
     return NormalizedPoint(
         min(1.0, max(0.0, landmark.x)),
         min(1.0, max(0.0, landmark.y)),
@@ -363,7 +382,7 @@ def _has_self_intersection(points: tuple[NormalizedPoint, ...]) -> bool:
         for second_index in range(first_index + 2, segment_count):
             if first_index == 0 and second_index == segment_count - 1:
                 continue
-            if _segments_cross(
+            if _segments_intersect(
                 first_start,
                 first_finish,
                 points[second_index],
@@ -373,7 +392,7 @@ def _has_self_intersection(points: tuple[NormalizedPoint, ...]) -> bool:
     return False
 
 
-def _segments_cross(
+def _segments_intersect(
     first_start: NormalizedPoint,
     first_finish: NormalizedPoint,
     second_start: NormalizedPoint,
@@ -383,7 +402,25 @@ def _segments_cross(
     second_side = _cross(first_start, first_finish, second_finish)
     third_side = _cross(second_start, second_finish, first_start)
     fourth_side = _cross(second_start, second_finish, first_finish)
-    return first_side * second_side < -1e-12 and third_side * fourth_side < -1e-12
+    if first_side * second_side < -1e-12 and third_side * fourth_side < -1e-12:
+        return True
+    return (
+        (abs(first_side) <= 1e-12 and _on_segment(first_start, first_finish, second_start))
+        or (abs(second_side) <= 1e-12 and _on_segment(first_start, first_finish, second_finish))
+        or (abs(third_side) <= 1e-12 and _on_segment(second_start, second_finish, first_start))
+        or (abs(fourth_side) <= 1e-12 and _on_segment(second_start, second_finish, first_finish))
+    )
+
+
+def _on_segment(
+    start: NormalizedPoint,
+    finish: NormalizedPoint,
+    point: NormalizedPoint,
+) -> bool:
+    return (
+        min(start.x, finish.x) - 1e-12 <= point.x <= max(start.x, finish.x) + 1e-12
+        and min(start.y, finish.y) - 1e-12 <= point.y <= max(start.y, finish.y) + 1e-12
+    )
 
 
 def _cross(start: NormalizedPoint, finish: NormalizedPoint, point: NormalizedPoint) -> float:

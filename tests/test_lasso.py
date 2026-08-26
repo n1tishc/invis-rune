@@ -5,10 +5,8 @@ import unittest
 import numpy as np
 
 from magicians_eraser.hand_observation import (
-    Handedness,
     HandIdentity,
     HandObservation,
-    NormalizedLandmark,
     ObservedHand,
 )
 from magicians_eraser.lasso import (
@@ -21,6 +19,7 @@ from magicians_eraser.lasso import (
     LassoRejected,
     LassoRejectionReason,
 )
+from tests.lasso_support import observed_hand as _hand
 
 
 class LassoControllerTests(unittest.TestCase):
@@ -133,6 +132,47 @@ class LassoControllerTests(unittest.TestCase):
         self.assertEqual(rejected[-1].reason, LassoRejectionReason.INVALID_GEOMETRY)
         self.assertFalse(any(isinstance(event, LassoCompleted) for event in controller.events))
 
+    def test_touching_and_overlapping_lassos_are_invalid_geometry(self) -> None:
+        paths = {
+            "repeated interior vertex": (
+                (0.1, 0.1),
+                (0.9, 0.1),
+                (0.9, 0.9),
+                (0.1, 0.9),
+                (0.9, 0.1),
+                (0.1, 0.5),
+            ),
+            "overlapping segment": (
+                (0.1, 0.1),
+                (0.9, 0.1),
+                (0.9, 0.9),
+                (0.1, 0.9),
+                (0.5, 0.9),
+                (0.9, 0.9),
+                (0.1, 0.5),
+            ),
+        }
+        for scenario, points in paths.items():
+            with self.subTest(scenario=scenario):
+                controller = LassoController(
+                    LassoConfig(
+                        sample_distance=0.05,
+                        minimum_duration_ms=100.0,
+                        minimum_path_length=0.2,
+                        minimum_area=0.01,
+                    ),
+                    canonical_resolution=(100, 80),
+                )
+                _trace(controller, HandIdentity(1), points)
+
+                rejected = [
+                    event for event in controller.events if isinstance(event, LassoRejected)
+                ]
+                self.assertEqual(
+                    rejected[-1].reason,
+                    LassoRejectionReason.INVALID_GEOMETRY,
+                )
+
     def test_controlling_hand_loss_cancels_without_completing(self) -> None:
         controller = LassoController(canonical_resolution=(100, 80))
         owner = HandIdentity(1)
@@ -244,26 +284,6 @@ def _trace(
                 (_hand(owner, x, y, pinching=frame_id < len(points) - 1),),
             )
         )
-
-
-def _hand(
-    hand_id: HandIdentity,
-    x: float,
-    y: float,
-    *,
-    pinching: bool,
-) -> ObservedHand:
-    landmarks = [NormalizedLandmark(x, y, 0.0) for _ in range(21)]
-    landmarks[8] = NormalizedLandmark(x, y, 0.0)
-    return ObservedHand(
-        hand_id=hand_id,
-        handedness=Handedness.LEFT,
-        handedness_score=0.99,
-        landmarks=tuple(landmarks),
-        pinch_ratio=0.2 if pinching else 0.8,
-        pinching=pinching,
-        open_palm=False,
-    )
 
 
 if __name__ == "__main__":
