@@ -22,6 +22,8 @@ explicitly opted-in, private development fixture recording; it does not enable
 recording during ordinary camera use. Ticket 17 replays those raw, private fixtures
 through the same camera-session coordinator with scripted interaction and temporal
 results, retaining no imagery unless the existing explicit recorder is enabled.
+Ticket 18 adds a live, 12-combination acceptance matrix: its retained report contains
+only measurements and explicit operator assessments, never camera imagery.
 
 ## Prepare the pinned environment
 
@@ -222,6 +224,39 @@ directory is discarded rather than published.
 `--report /path/report.json` remains a separate, explicit numerical-only option. It
 does not retain frames; it may be combined with fixture recording when both artifacts
 are wanted.
+
+## Run the basic acceptance matrix
+
+Ticket 18 requires every one of the six supported Targets (mug, hardcover book,
+cereal box, opaque bottle, ball, and remote control) against exactly two contrasting
+Calibrated Scenes. For each combination, copy
+[`docs/basic-trial-assessment.example.json`](docs/basic-trial-assessment.example.json),
+and use it as the post-session operator checklist. The command asks for each answer
+only after the live session exits. A true release-blocker answer records a failed
+trial; do not change it merely to complete the matrix.
+
+Run one physical trial at a time. The command always starts the same camera-0,
+EdgeTAM-on-MPS, two-hand, composited Presentation Mode session used by `run-camera`:
+
+```bash
+.venv/bin/run-basic-acceptance \
+  --target mug \
+  --scene light-detailed \
+  --report /path/to/basic-acceptance.json
+```
+
+Calibrate, draw the Lasso, complete validated acquisition, slowly move the Vanished
+Target, and deliberately Reveal it at its current position before quitting. After
+quitting, declare the two scene labels together and answer the operator prompts from
+the checklist. Repeat with the same report path for every combination. The report retains every attempt,
+uses the latest attempt for each Target/scene pair, and remains `blocked` (the command
+returns exit code 1) until all 12 current trials pass. A failed combination therefore
+cannot disappear from the report without a corrected rerun. The report includes
+capture-to-display and tracker p50/p95 values, displayed FPS, every drop counter,
+peak memory, acquisition retries, Tracking Loss count, pass/fail reasons, and the
+operator's safety/visual observations. It contains no raw frames, masks, or video.
+Use `--record-fixture local-recordings/...` only when a separate explicit private
+development recording is needed.
 
 Private recordings are not shared test data. After obtaining consent from everyone
 and for every visible scene, curate one with the deliberately separate command:

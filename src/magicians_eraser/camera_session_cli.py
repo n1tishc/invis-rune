@@ -24,6 +24,7 @@ from magicians_eraser.camera_session import (
     CameraCommand,
     CameraSession,
     CameraSessionConfig,
+    CameraSessionResult,
     DisplayDiagnostics,
     IdentityFrameProcessor,
     ProcessedFrame,
@@ -345,83 +346,89 @@ class OpenCVCameraSessionDisplay:
             raise RuntimeError("native camera display must run on its creating main thread")
 
 
+def run_live_camera_session(configuration: CameraSessionConfig) -> CameraSessionResult:
+    """Run the one production M2/EdgeTAM camera session used by live acceptance."""
+
+    verify_runtime()
+    backend = load_backend(DEFAULT_MANIFEST, "edgetam")
+    if preflight_backend(
+        backend,
+        DEFAULT_MODEL_DIRECTORY,
+        manifest_path=DEFAULT_MANIFEST,
+    ):
+        raise RuntimeError("EdgeTAM and hand assets failed preflight")
+    hand_observer = MediaPipeHandObserver.open(
+        configuration.hand_model_path,
+        configuration.hand_observation,
+    )
+    try:
+        segmenter = EdgeTAMLiveSegmenter.load(
+            checkpoint_path=configuration.tracker_checkpoint_path,
+            config_path=configuration.tracker_config_path,
+            device=configuration.tracker_device,
+            inference_resolution=configuration.tracker_inference_resolution,
+        )
+        target_acquisition = TargetMaskAcquisition(
+            segmenter,
+            configuration.target_acquisition,
+        )
+        target_tracking = TargetTracker(
+            segmenter,
+            configuration.target_tracking,
+            close_segmenter=False,
+        )
+    except Exception:
+        hand_observer.close()
+        raise
+    try:
+        camera = OpenCVCamera.open(
+            configuration.camera_id,
+            width=configuration.width,
+            height=configuration.height,
+        )
+    except Exception:
+        target_acquisition.close()
+        target_tracking.close()
+        hand_observer.close()
+        raise
+    source = LatestFrameCamera(camera)
+    fixture_recorder: _DevelopmentFixtureRecorder | None = None
+    try:
+        fixture_recorder = _create_fixture_recorder(configuration, source)
+        initial_frame = source.read(timeout_seconds=2.0)
+        if initial_frame is None:
+            raise CameraError("camera returned no frame within 2 seconds")
+        display = OpenCVCameraSessionDisplay()
+    except Exception:
+        if fixture_recorder is not None:
+            fixture_recorder.abort()
+        source.close()
+        target_acquisition.close()
+        target_tracking.close()
+        hand_observer.close()
+        raise
+    print(
+        f"Camera {configuration.camera_id}: requested "
+        f"{configuration.width}x{configuration.height}; actual "
+        f"{_resolution(source.capture_resolution)}; canonical "
+        f"{_resolution(source.canonical_resolution)}"
+    )
+    return CameraSession(
+        configuration=configuration,
+        source=source,
+        processor=IdentityFrameProcessor(),
+        display=display,
+        hand_observer=hand_observer,
+        target_acquisition=target_acquisition,
+        target_tracking=target_tracking,
+        _fixture_recorder=fixture_recorder,
+    ).run(initial_frame=initial_frame)
+
+
 def camera_main(arguments: Sequence[str] | None = None) -> int:
     try:
         configuration = parse_camera_session_config(arguments)
-        verify_runtime()
-        backend = load_backend(DEFAULT_MANIFEST, "edgetam")
-        if preflight_backend(
-            backend,
-            DEFAULT_MODEL_DIRECTORY,
-            manifest_path=DEFAULT_MANIFEST,
-        ):
-            raise RuntimeError("EdgeTAM and hand assets failed preflight")
-        hand_observer = MediaPipeHandObserver.open(
-            configuration.hand_model_path,
-            configuration.hand_observation,
-        )
-        try:
-            segmenter = EdgeTAMLiveSegmenter.load(
-                checkpoint_path=configuration.tracker_checkpoint_path,
-                config_path=configuration.tracker_config_path,
-                device=configuration.tracker_device,
-                inference_resolution=configuration.tracker_inference_resolution,
-            )
-            target_acquisition = TargetMaskAcquisition(
-                segmenter,
-                configuration.target_acquisition,
-            )
-            target_tracking = TargetTracker(
-                segmenter,
-                configuration.target_tracking,
-                close_segmenter=False,
-            )
-        except Exception:
-            hand_observer.close()
-            raise
-        try:
-            camera = OpenCVCamera.open(
-                configuration.camera_id,
-                width=configuration.width,
-                height=configuration.height,
-            )
-        except Exception:
-            target_acquisition.close()
-            target_tracking.close()
-            hand_observer.close()
-            raise
-        source = LatestFrameCamera(camera)
-        fixture_recorder: _DevelopmentFixtureRecorder | None = None
-        try:
-            fixture_recorder = _create_fixture_recorder(configuration, source)
-            initial_frame = source.read(timeout_seconds=2.0)
-            if initial_frame is None:
-                raise CameraError("camera returned no frame within 2 seconds")
-            display = OpenCVCameraSessionDisplay()
-        except Exception:
-            if fixture_recorder is not None:
-                fixture_recorder.abort()
-            source.close()
-            target_acquisition.close()
-            target_tracking.close()
-            hand_observer.close()
-            raise
-        print(
-            f"Camera {configuration.camera_id}: requested "
-            f"{configuration.width}x{configuration.height}; actual "
-            f"{_resolution(source.capture_resolution)}; canonical "
-            f"{_resolution(source.canonical_resolution)}"
-        )
-        result = CameraSession(
-            configuration=configuration,
-            source=source,
-            processor=IdentityFrameProcessor(),
-            display=display,
-            hand_observer=hand_observer,
-            target_acquisition=target_acquisition,
-            target_tracking=target_tracking,
-            _fixture_recorder=fixture_recorder,
-        ).run(initial_frame=initial_frame)
+        result = run_live_camera_session(configuration)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Camera session failed: {error}", file=sys.stderr)
         return 2

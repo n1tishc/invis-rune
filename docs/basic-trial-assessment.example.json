@@ -1,0 +1,18 @@
+{
+  "live_m2_webcam": true,
+  "two_hand_observation": true,
+  "presentation_mode": true,
+  "slow_supported_movement": true,
+  "reveal_at_current_target_position": true,
+  "contrasting_scene_pair": ["dark-minimal", "light-detailed"],
+  "recognizable_target_residue": false,
+  "wrong_object_reacquisition": false,
+  "severe_hand_erasure": false,
+  "severe_calibrated_scene_erasure": false,
+  "severe_unrelated_region_erasure": false,
+  "crash_or_deadlock": false,
+  "growing_delay": false,
+  "silent_asset_download": false,
+  "normal_operation_image_persistence": false,
+  "static_fallback": false
+}

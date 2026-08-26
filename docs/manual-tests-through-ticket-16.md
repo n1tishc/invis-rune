@@ -1,7 +1,7 @@
-# Manual acceptance tests through Ticket 16
+# Manual acceptance tests through Ticket 18
 
 Use this checklist on the supported Apple Silicon Mac before proceeding beyond
-Ticket 16. It covers behavior that automated tests cannot establish reliably: the
+Ticket 18. It covers behavior that automated tests cannot establish reliably: the
 physical camera, native window, perceived mirroring and latency, calibration and
 gesture feedback, and the visual quality of the live illusion.
 
@@ -464,9 +464,53 @@ Pass when:
   quit produce no imagery files.
 - Shared-fixture curation is impossible without the distinct consent-confirmed command.
 
+### M21 — Complete the 12-trial basic acceptance matrix
+
+1. Prepare two fixed, contrasting Calibrated Scenes. For each one, keep the camera
+   position, lighting, and persistent background elements fixed for that scene. Name
+   them consistently, for example `light-detailed` and `dark-minimal`.
+2. Review `docs/basic-trial-assessment.example.json` before each trial. It is the
+   post-session operator checklist; the command asks these questions only after the
+   live run ends. For every pair, enter the same two scene labels when prompted, which
+   records one explicit operator confirmation that the pair is contrasting.
+3. Run the following command for each Target/scene pair, changing the Target and
+   scene but keeping the same acceptance-report path:
+
+   ```bash
+   .venv/bin/run-basic-acceptance \
+     --target mug \
+     --scene light-detailed \
+     --report /tmp/invis-rune-basic-acceptance.json
+   ```
+
+4. In every run: capture a Clean Plate, use either hand to draw a valid Lasso, wait
+   for validated acquisition and temporal lock, slowly move the Vanished Target, and
+   make the deliberate Reveal Gesture away from it. Observe two hands at some point
+   and keep Debug Mode off for the judged performance.
+5. After quitting, answer only what happened in that trial. Mark a blocker `yes` for
+   recognizable Target residue after stabilization, wrong-object reacquisition, severe
+   hand, Calibrated Scene, or unrelated-region erasure, crash/deadlock, growing delay,
+   any silent download, normal-operation image persistence, or a static fallback.
+   Shadows and reflections are not Target-residue failures.
+6. Inspect the cumulative report after each command. It must contain the exact
+   measurements for that run: capture-to-display p50/p95, tracker-inference p50/p95,
+   displayed FPS, drop counters, peak memory, acquisition retries, Tracking Loss
+   count, and the pass/fail reason. It must contain no raw frame, mask, or video data.
+   A numerical report is retained independently; add `--record-fixture` only if an
+   explicitly opted-in private development fixture is needed.
+7. If any trial fails, leave the report in place. Correct the underlying behavior and
+   rerun that same Target/scene combination with a new honest assessment. The prior
+   attempt remains in the report history and only the latest result is considered
+   current.
+
+Pass when the report status is `complete`, with two named contrasting scenes and all
+12 current combinations passing. A command returning `1` with `Matrix status:
+blocked` is expected until that final condition holds. Do not declare Ticket 18
+complete from a partial matrix or from an unmeasured replay.
+
 ## Go/no-go decision
 
-Proceed beyond Ticket 16 when M01–M20 pass and the automated baseline is green. Log
+Proceed beyond Ticket 18 when M01–M21 pass and the automated baseline is green. Log
 any failure with its test ID, terminal output, a photo/screenshot if useful, and Debug
 Mode measurements.
 
