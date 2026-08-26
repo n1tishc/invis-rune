@@ -48,6 +48,7 @@ class TrackingLossReason(Enum):
 
 @dataclass(frozen=True)
 class TrackingLossConfig:
+    maximum_result_age_ms: float = 150.0
     occlusion_grace_ms: float = 500.0
     minimum_area_ratio: float = 0.25
     maximum_area_ratio: float = 4.0
@@ -59,6 +60,8 @@ class TrackingLossConfig:
     minimum_backend_score: float = 0.05
 
     def __post_init__(self) -> None:
+        if self.maximum_result_age_ms <= 0:
+            raise ValueError("maximum Target result age must be positive")
         if self.occlusion_grace_ms < 0:
             raise ValueError("Tracking Loss occlusion grace must not be negative")
         if self.occlusion_grace_ms > 500:
@@ -323,6 +326,8 @@ class VanishCoordinator:
                 tracking.result_frame,
             ):
                 return None
+            return self._tracking_lost(frame, TrackingLossReason.STALE_MASK, presented_at_ns)
+        if _result_age_ns(frame, presented_at_ns) > _maximum_result_age_ns(self._configuration):
             return self._tracking_lost(frame, TrackingLossReason.STALE_MASK, presented_at_ns)
         if not result.mask.any():
             return self._render_occlusion(frame, presented_at_ns)
@@ -597,6 +602,14 @@ def _reveal_duration_ns(configuration: VanishConfig) -> float:
 
 def _occlusion_grace_ns(configuration: VanishConfig) -> float:
     return configuration.tracking_loss.occlusion_grace_ms * 1_000_000
+
+
+def _maximum_result_age_ns(configuration: VanishConfig) -> float:
+    return configuration.tracking_loss.maximum_result_age_ms * 1_000_000
+
+
+def _result_age_ns(frame: FramePacket, presented_at_ns: int) -> int:
+    return max(0, presented_at_ns - frame.captured_at_ns)
 
 
 def _touches_frame_edge(mask: NDArray[np.bool_]) -> bool:

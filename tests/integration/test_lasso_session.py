@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import unittest
 from collections.abc import Sequence
 from unittest.mock import patch
@@ -63,6 +64,7 @@ from magicians_eraser.temporal import (
 from magicians_eraser.vanish import (
     RevealCompleted,
     TrackingLossConfig,
+    TrackingLossReason,
     TrackingLost,
     VanishCompleted,
     VanishConfig,
@@ -72,6 +74,30 @@ from tests.lasso_support import observed_hand as _hand
 
 
 class LassoCoordinatorTests(unittest.TestCase):
+    def test_slow_tracker_stays_bounded_and_ends_vanish_as_tracking_loss(self) -> None:
+        target_mask = np.zeros((720, 1280), dtype=np.bool_)
+        target_mask[300:400, 500:620] = True
+        tracking = _SlowTracking(target_mask)
+        display = _SlowTrackingDisplay(tracking)
+        frames = tuple(_target_scene_frame(frame_id, target_mask) for frame_id in range(12))
+
+        result = CameraSession(
+            configuration=CameraSessionConfig(handoff_poll_seconds=0.001),
+            source=_PacedSource(frames, display),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            clock=_SteppingClock(),
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver({}),
+            target_tracking=tracking,
+        ).run()
+
+        losses = [event for event in result.vanish_events if isinstance(event, TrackingLost)]
+        self.assertEqual([event.reason for event in losses], [TrackingLossReason.STALE_MASK])
+        self.assertGreaterEqual(tracking.dropped_frames, 2)
+        self.assertGreaterEqual(len(display.diagnostics), 3)
+        self.assertTrue(np.all(display.rendered_frames[-1][target_mask] == 200))
+
     def test_reveal_completion_clears_the_target_tracking_session_for_a_new_lasso(self) -> None:
         target_mask = np.zeros((720, 1280), dtype=np.bool_)
         target_mask[300:400, 500:620] = True
@@ -97,6 +123,7 @@ class LassoCoordinatorTests(unittest.TestCase):
                         minimum_direction_delta_px=40,
                         required_direction_reversals=2,
                     ),
+                    tracking_loss=TrackingLossConfig(maximum_result_age_ms=1_000_000_000_000),
                 ),
             ),
             source=_PacedSource(frames, display),
@@ -252,6 +279,7 @@ class LassoCoordinatorTests(unittest.TestCase):
             source=source,
             processor=IdentityFrameProcessor(),
             display=display,
+            clock=_SteppingClock(),
             calibration=_ready_calibration(),
             hand_observer=observer,
         ).run()
@@ -391,6 +419,9 @@ class LassoCoordinatorTests(unittest.TestCase):
                     minimum_area=0.05,
                 ),
                 target_acquisition=TargetAcquisitionConfig(stability_frame_count=3),
+                vanish=VanishConfig(
+                    tracking_loss=TrackingLossConfig(maximum_result_age_ms=1_000_000_000_000),
+                ),
             ),
             source=_AcquisitionPacedSource(
                 tuple(_frame(index) for index in range(7)),
@@ -512,6 +543,9 @@ class LassoCoordinatorTests(unittest.TestCase):
                     minimum_area=0.05,
                 ),
                 target_acquisition=TargetAcquisitionConfig(stability_frame_count=3),
+                vanish=VanishConfig(
+                    tracking_loss=TrackingLossConfig(maximum_result_age_ms=1_000_000_000_000),
+                ),
             ),
             source=_TrackingPacedSource(
                 tuple(_frame(index) for index in range(9)),
@@ -637,6 +671,7 @@ class LassoCoordinatorTests(unittest.TestCase):
                 vanish=VanishConfig(
                     dissolve_duration_ms=250,
                     compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+                    tracking_loss=TrackingLossConfig(maximum_result_age_ms=1_000_000_000_000),
                 ),
             ),
             source=_TrackingPacedSource(frames, display, segmenter, acquisition, tracking),
@@ -863,9 +898,100 @@ class _AlwaysTracking:
         pass
 
 
+class _SlowTracking:
+    def __init__(self, mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]]) -> None:
+        self._mask = mask
+        self._release = threading.Event()
+        self._first_frame: FramePacket | None = None
+        self._worker: threading.Thread | None = None
+        self._view = TargetTrackingView(
+            phase=TargetTrackingPhase.TRACKING,
+            configuration=TargetTrackingConfig(),
+            target_id="target-1",
+            result=None,
+            result_frame=None,
+            failure_reason=None,
+            dropped_frames=0,
+        )
+        self.dropped_frames = 0
+
+    @property
+    def view(self) -> TargetTrackingView:
+        return self._view
+
+    @property
+    def events(self) -> tuple[TargetTrackingEvent, ...]:
+        return ()
+
+    def initialize(self, acquisition: TargetAcquisitionInput) -> bool:
+        del acquisition
+        return False
+
+    def submit(self, frame: FramePacket) -> bool:
+        if self._first_frame is None:
+            self._first_frame = frame
+            self._worker = threading.Thread(target=self._publish_after_delay)
+            self._worker.start()
+        else:
+            self.dropped_frames += 1
+            self._view = TargetTrackingView(
+                phase=self._view.phase,
+                configuration=self._view.configuration,
+                target_id=self._view.target_id,
+                result=self._view.result,
+                result_frame=self._view.result_frame,
+                failure_reason=self._view.failure_reason,
+                dropped_frames=self.dropped_frames,
+            )
+        return True
+
+    def release(self) -> None:
+        self._release.set()
+
+    def reset(self) -> None:
+        self._view = TargetTrackingView(
+            phase=TargetTrackingPhase.IDLE,
+            configuration=self._view.configuration,
+            target_id=None,
+            result=None,
+            result_frame=None,
+            failure_reason=None,
+            dropped_frames=self.dropped_frames,
+        )
+
+    def raise_if_failed(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.release()
+        if self._worker is not None:
+            self._worker.join()
+
+    def _publish_after_delay(self) -> None:
+        self._release.wait(timeout=1.0)
+        frame = self._first_frame
+        assert frame is not None
+        self._view = TargetTrackingView(
+            phase=TargetTrackingPhase.TRACKING,
+            configuration=self._view.configuration,
+            target_id="target-1",
+            result=MaskResult(
+                "target-1",
+                frame.frame_id,
+                frame.captured_at_ns,
+                self._mask,
+                0.9,
+                200.0,
+            ),
+            result_frame=frame,
+            failure_reason=None,
+            dropped_frames=self.dropped_frames,
+        )
+
+
 class _SteppingClock:
     def __init__(self) -> None:
-        self._now = 10_000_000_000
+        self._now = 1_000_000_000
 
     def __call__(self) -> int:
         self._now += 125_000_000
@@ -994,6 +1120,21 @@ class _LassoDisplay:
 
     def close(self) -> None:
         pass
+
+
+class _SlowTrackingDisplay(_LassoDisplay):
+    def __init__(self, tracking: _SlowTracking) -> None:
+        super().__init__(quit_after=1_000_000)
+        self._tracking = tracking
+        self._poll_count = 0
+
+    def poll(self) -> CameraCommand:
+        self._poll_count += 1
+        if self._poll_count == 4:
+            self._tracking.release()
+        if any(item.vanish.phase is VanishPhase.TRACKING_LOST for item in self.diagnostics):
+            return CameraCommand.QUIT
+        return CameraCommand.CONTINUE
 
 
 class _AcquisitionPacedSource(_PacedSource):

@@ -13,6 +13,7 @@ from magicians_eraser.target_acquisition import (
     build_acquisition_prompt,
 )
 from magicians_eraser.target_tracking import (
+    TargetTracked,
     TargetTracker,
     TargetTrackingConfig,
     TargetTrackingFailureReason,
@@ -22,6 +23,44 @@ from magicians_eraser.temporal import FramePacket, MaskCandidate, MaskResult, Ta
 
 
 class TargetTrackingTests(unittest.TestCase):
+    def test_slow_tracker_discards_superseded_unprocessed_frames(self) -> None:
+        initial_mask = _mask(2)
+        segmenter = _SlowTrackingSegmenter(initial_mask)
+        tracker = TargetTracker(segmenter)
+
+        self.assertTrue(tracker.initialize(_acquisition(_frame(10), initial_mask)))
+        self.assertTrue(segmenter.wait_for_calls(1))
+        self.assertTrue(tracker.submit(_frame(11)))
+        self.assertTrue(segmenter.wait_for_tracking_start())
+        for frame_id in range(12, 21):
+            self.assertTrue(tracker.submit(_frame(frame_id)))
+        segmenter.release_tracking()
+        self.assertTrue(segmenter.wait_for_calls(3))
+        tracker.close()
+
+        tracked_frame_ids = [
+            frame.frame_id for operation, frame, _target in segmenter.calls if operation == "track"
+        ]
+        self.assertEqual(tracked_frame_ids, [11, 20])
+        self.assertGreaterEqual(tracker.view.dropped_frames, 8)
+
+    def test_tracking_event_history_stays_bounded_while_the_target_moves(self) -> None:
+        initial_mask = _mask(2)
+        segmenter = _ScriptedSegmenter((initial_mask,) * 6)
+        tracker = TargetTracker(segmenter)
+
+        self.assertTrue(tracker.initialize(_acquisition(_frame(10), initial_mask)))
+        self.assertTrue(segmenter.wait_for_calls(1))
+        for frame_id in range(11, 16):
+            self.assertTrue(tracker.submit(_frame(frame_id)))
+            self.assertTrue(segmenter.wait_for_calls(frame_id - 9))
+
+        tracker.close()
+
+        self.assertLessEqual(len(tracker.events), 3)
+        tracked = [event for event in tracker.events if isinstance(event, TargetTracked)]
+        self.assertEqual(len(tracked), 1)
+
     def test_assigns_one_target_identity_and_tracks_that_identity(self) -> None:
         frame = _frame(10)
         initial_mask = _mask(2)
@@ -250,6 +289,24 @@ class _ScriptedSegmenter:
             self.calls.append((operation, frame, target_id))
             self._condition.notify_all()
         return MaskResult(target_id, frame.frame_id, frame.captured_at_ns, mask, 0.8, 4.0)
+
+
+class _SlowTrackingSegmenter(_ScriptedSegmenter):
+    def __init__(self, mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]]) -> None:
+        super().__init__((mask, mask, mask))
+        self._tracking_started = threading.Event()
+        self._release_tracking = threading.Event()
+
+    def track(self, frame: FramePacket) -> MaskResult:
+        self._tracking_started.set()
+        self._release_tracking.wait(timeout=1.0)
+        return self._result("track", frame, "target-1")
+
+    def wait_for_tracking_start(self) -> bool:
+        return self._tracking_started.wait(timeout=1.0)
+
+    def release_tracking(self) -> None:
+        self._release_tracking.set()
 
 
 class _InvalidResultSegmenter(_ScriptedSegmenter):

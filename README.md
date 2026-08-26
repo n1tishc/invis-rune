@@ -177,11 +177,22 @@ the Vanish immediately and restore the raw view. Presentation Mode then says
 is retained, and a later Vanish requires a new Lasso and validated acquisition. Debug
 Mode displays the remaining grace time and, when applicable, the Tracking Loss reason.
 
-Capture and background processing use independent capacity-one latest-value
+Ticket 15 keeps every live handoff capacity-one and measures the live Vanish instead
+of allowing stale work to build up. A tracker result is composited only for its exact
+source frame and only while it is within the 150 ms capture-to-display budget; an
+otherwise frame-correct late result ends the Vanish as Tracking Loss. Debug Mode shows
+p50/p95 capture-to-display, temporal-inference, and composition timings along with
+capture, processing, display, hand, and tracking drops. Add
+`--report /tmp/magicians-eraser-vanish.json` to `run-camera` to write one explicit
+JSON report containing those stage timings, displayed FPS, and process-memory
+peak/growth. It refuses to overwrite an existing file and never retains live frames,
+masks, or rendered video.
+
+Capture, temporal inference, composition, and display use bounded latest-value
 handoffs. If downstream work falls behind, stale frames are replaced and counted
 instead of accumulating latency. The final terminal summary reports numerical
 capture, display, processing, end-to-end, and drop metrics. No webcam frame, mask, or
-rendered image is written to disk.
+rendered image is written to disk unless the explicit numerical report is requested.
 
 ## Replay a supplied Target mask
 

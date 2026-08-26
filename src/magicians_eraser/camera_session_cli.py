@@ -27,6 +27,7 @@ from magicians_eraser.camera_session import (
     DisplayDiagnostics,
     IdentityFrameProcessor,
     ProcessedFrame,
+    write_camera_session_report,
 )
 from magicians_eraser.hand_observation import (
     HandObservation,
@@ -68,6 +69,11 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
         default=1024,
         help="tested EdgeTAM acquisition resolution",
     )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="write one explicit numerical live-Vanish report; refuses to overwrite",
+    )
     options = parser.parse_args(arguments)
     return CameraSessionConfig(
         camera_id=options.camera,
@@ -75,6 +81,7 @@ def parse_camera_session_config(arguments: Sequence[str] | None = None) -> Camer
         height=options.height,
         hand_model_path=options.hand_model,
         tracker_inference_resolution=options.inference_resolution,
+        report_path=options.report,
     )
 
 
@@ -107,9 +114,17 @@ class OpenCVCameraSessionDisplay:
                 f"display interval={diagnostics.display_interval_ms:.1f} ms",
                 f"processing={diagnostics.processing_ms:.1f} ms "
                 f"end-to-end={diagnostics.end_to_end_ms:.1f} ms",
+                "stage p50/p95 "
+                f"capture-to-display={diagnostics.stage_timings.capture_to_display_ms.p50:.1f}/"
+                f"{diagnostics.stage_timings.capture_to_display_ms.p95:.1f} ms "
+                f"inference={diagnostics.stage_timings.temporal_inference_ms.p50:.1f}/"
+                f"{diagnostics.stage_timings.temporal_inference_ms.p95:.1f} ms "
+                f"composition={diagnostics.stage_timings.composition_ms.p50:.1f}/"
+                f"{diagnostics.stage_timings.composition_ms.p95:.1f} ms",
                 f"drops capture={diagnostics.dropped_capture_frames} "
                 f"processing={diagnostics.dropped_processing_frames} "
                 f"display={diagnostics.dropped_display_frames} "
+                f"tracking={diagnostics.dropped_tracking_frames} "
                 f"hands={diagnostics.dropped_hand_frames}",
                 f"session={diagnostics.calibration.session_state.value} "
                 f"calibration={diagnostics.calibration.phase.value} "
@@ -385,12 +400,20 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
         print(f"Camera session failed: {error}", file=sys.stderr)
         return 2
 
+    if configuration.report_path is not None:
+        try:
+            write_camera_session_report(result, configuration.report_path)
+        except OSError as error:
+            print(f"Camera session report failed: {error}", file=sys.stderr)
+            return 2
+
     print(f"Displayed frames: {result.displayed_frames}")
     print(
         "Drops: "
         f"capture={result.dropped_capture_frames}, "
         f"processing={result.dropped_processing_frames}, "
         f"display={result.dropped_display_frames}, "
+        f"tracking={result.dropped_tracking_frames}, "
         f"hands={result.dropped_hand_frames}"
     )
     print(
@@ -401,6 +424,18 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
     print(
         f"End-to-end: p50={result.end_to_end_p50_ms:.1f} ms, p95={result.end_to_end_p95_ms:.1f} ms"
     )
+    print(
+        "Stage timing p95: "
+        f"inference={result.stage_timings.temporal_inference_ms.p95:.1f} ms, "
+        f"composition={result.stage_timings.composition_ms.p95:.1f} ms"
+    )
+    print(
+        f"Displayed FPS: {result.displayed_fps:.1f}; "
+        f"peak process memory: {result.peak_process_memory_bytes} bytes; "
+        f"growth: {result.process_memory_growth_bytes} bytes"
+    )
+    if configuration.report_path is not None:
+        print(f"Report: {configuration.report_path.resolve()}")
     print(f"Session state: {result.session_state.value}")
     return 0
 

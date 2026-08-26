@@ -15,6 +15,8 @@ from magicians_eraser.temporal import (
     owned_binary_mask,
 )
 
+MAX_RETAINED_TRACKING_EVENTS = 3
+
 
 class TargetTrackingPhase(Enum):
     IDLE = "idle"
@@ -222,7 +224,8 @@ class TargetTracker:
             self._result = None
             self._result_frame = None
             self._failure_reason = None
-            self._events.append(TargetInitializationStarted(target_id, acquisition))
+            self._events.clear()
+            self._append_event(TargetInitializationStarted(target_id, acquisition))
             generation = self._generation
         self._input.publish(_InitializationRequest(generation, target_id, acquisition))
         return True
@@ -303,9 +306,9 @@ class TargetTracker:
             self._result_frame = frame
             if isinstance(request, _InitializationRequest):
                 self._phase = TargetTrackingPhase.TRACKING
-                self._events.append(TargetInitialized(request.target_id, result))
+                self._append_event(TargetInitialized(request.target_id, result))
             else:
-                self._events.append(TargetTracked(request.target_id, result))
+                self._append_event(TargetTracked(request.target_id, result))
 
     def _reject(
         self,
@@ -321,9 +324,17 @@ class TargetTracker:
             self._result = None
             self._result_frame = None
             self._failure_reason = reason
-            self._events.append(TargetTrackingRejected(request.target_id, reason))
+            self._append_event(TargetTrackingRejected(request.target_id, reason))
         with self._segmenter_lock:
             self._segmenter.reset()
+
+    def _append_event(self, event: TargetTrackingEvent) -> None:
+        if isinstance(event, TargetTracked):
+            self._events[:] = [
+                previous for previous in self._events if not isinstance(previous, TargetTracked)
+            ]
+        self._events.append(event)
+        del self._events[:-MAX_RETAINED_TRACKING_EVENTS]
 
 
 def _result_failure_reason(

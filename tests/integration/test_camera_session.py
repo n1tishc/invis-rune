@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import threading
 import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -15,6 +17,7 @@ from magicians_eraser.camera_session import (
     CameraSessionConfig,
     DisplayDiagnostics,
     ProcessedFrame,
+    write_camera_session_report,
 )
 from magicians_eraser.camera_session_cli import parse_camera_session_config
 from magicians_eraser.live_io import (
@@ -27,6 +30,34 @@ from magicians_eraser.temporal import FramePacket
 
 
 class CameraSessionTests(unittest.TestCase):
+    def test_session_report_exposes_live_stage_percentiles_fps_drops_and_peak_memory(self) -> None:
+        source = _ScriptedSource(tuple(_frame(index) for index in range(3)))
+        result = CameraSession(
+            configuration=CameraSessionConfig(handoff_poll_seconds=0.001),
+            source=source,
+            processor=_RecordingProcessor(),
+            display=_ScriptedDisplay(),
+            clock=_TickingClock(start=2_000_000_000, step=1_000_000),
+            memory=_ScriptedMemory((100, 120)),
+        ).run()
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "vanish-report.json"
+            write_camera_session_report(result, output)
+            report = json.loads(output.read_text(encoding="utf-8"))
+
+        self.assertEqual(report["schema_version"], 1)
+        self.assertIn("capture_to_display_ms", report["stage_timings"])
+        self.assertIn("temporal_inference_ms", report["stage_timings"])
+        self.assertIn("composition_ms", report["stage_timings"])
+        self.assertIn("p50", report["stage_timings"]["processing_ms"])
+        self.assertIn("p95", report["stage_timings"]["processing_ms"])
+        self.assertGreaterEqual(report["displayed_fps"], 0.0)
+        self.assertEqual(report["dropped_frames"]["processing"], 0)
+        self.assertEqual(report["dropped_frames"]["tracking"], 0)
+        self.assertEqual(report["memory"]["peak_process_bytes"], 120)
+        self.assertEqual(report["memory"]["growth_bytes"], 20)
+
     def test_operational_cli_builds_the_central_typed_configuration(self) -> None:
         configuration = parse_camera_session_config(
             ("--camera", "3", "--hand-model", "/tmp/hand.task")
@@ -35,6 +66,11 @@ class CameraSessionTests(unittest.TestCase):
         self.assertEqual(
             configuration,
             CameraSessionConfig(camera_id=3, hand_model_path=Path("/tmp/hand.task")),
+        )
+
+        self.assertEqual(
+            parse_camera_session_config(("--report", "/tmp/vanish-report.json")).report_path,
+            Path("/tmp/vanish-report.json"),
         )
 
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
@@ -353,3 +389,12 @@ class _TickingClock:
     def __call__(self) -> int:
         self._current += self._step
         return self._current
+
+
+class _ScriptedMemory:
+    def __init__(self, samples: tuple[int, ...]) -> None:
+        self._samples = iter(samples)
+        self._last = samples[-1]
+
+    def current_process_bytes(self) -> int:
+        return next(self._samples, self._last)

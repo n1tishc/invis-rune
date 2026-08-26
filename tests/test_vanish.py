@@ -33,6 +33,22 @@ from magicians_eraser.vanish import (
 
 
 class VanishCoordinatorTests(unittest.TestCase):
+    def test_stale_but_frame_correct_tracker_result_ends_vanish_without_late_erasure(self) -> None:
+        coordinator, clean_plate, target_mask = _vanished_coordinator()
+        delayed_frame = _target_frame(2, target_mask)
+
+        rendered = coordinator.render(
+            delayed_frame,
+            _tracking(delayed_frame, target_mask),
+            clean_plate,
+            presented_at_ns=delayed_frame.captured_at_ns + 151_000_000,
+        )
+
+        assert rendered is not None
+        self.assertIs(rendered.view.phase, VanishPhase.TRACKING_LOST)
+        self.assertIs(rendered.view.tracking_loss_reason, TrackingLossReason.STALE_MASK)
+        self.assertTrue(np.all(rendered.frame.bgr[target_mask] == 200))
+
     def test_replay_ignores_target_translation_without_a_reveal_gesture(self) -> None:
         coordinator, clean_plate, _target_mask = _vanished_coordinator()
         for frame_id, left in enumerate((650, 750, 850), start=2):

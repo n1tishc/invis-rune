@@ -1,7 +1,7 @@
-# Manual acceptance tests through Ticket 14
+# Manual acceptance tests through Ticket 15
 
 Use this checklist on the supported Apple Silicon Mac before proceeding beyond
-Ticket 14. It covers behavior that automated tests cannot establish reliably: the
+Ticket 15. It covers behavior that automated tests cannot establish reliably: the
 physical camera, native window, perceived mirroring and latency, calibration and
 gesture feedback, and the visual quality of the live illusion.
 
@@ -398,9 +398,42 @@ Pass when:
   clear. Returning the Target does not automatically reacquire or Vanish it: perform
   a new Lasso and validated acquisition before another Vanish can begin.
 
+### M19 — Sustain bounded live Vanish performance
+
+1. Choose a new report path and run
+   `.venv/bin/run-camera --camera 0 --report /tmp/invis-rune-vanish-30s.json`.
+2. Calibrate, acquire the Target, wait for Vanish, then keep it moving gently for at
+   least 30 seconds. Include a short Reveal and a second Vanish if practical; do not
+   intentionally occlude it for more than 0.5 seconds during the measured portion.
+3. Turn on Debug Mode for the beginning and end of the run. Make several sharp hand
+   movements away from the Target, then quit and inspect the JSON report.
+4. For the soak gate, repeat with a fresh report path for five minutes. Note peak
+   process memory and growth from the report at the end; never reuse a report path
+   because the command refuses overwrites.
+
+Pass when:
+
+- Debug Mode continues to update p50/p95 capture-to-display, temporal-inference, and
+  composition timings, along with capture/processing/display/hand/tracking drops. The
+  window accepts input and Capture does not visibly stall while the Target is Vanished
+  or Revealed.
+- The 30-second report records at least `15` displayed FPS and p95
+  `capture_to_display_ms` at or below `150`. Values must not trend upward from the
+  beginning to the end of the run. The dissolve and Reveal remain about 250 ms rather
+  than waiting behind tracking work.
+- The JSON has `stage_timings`, `displayed_fps`, `dropped_frames`, and `memory` with
+  p50/p95/maximum timing values. Non-zero drops are allowed and expected when work is
+  superseded; delayed frames must never surface later as a delayed Vanish.
+- If Tracking Loss occurs during overload, the raw live view and
+  `Tracking lost — lasso again` win over a delayed or speculative replacement.
+- Across the five-minute soak, process memory, Debug Mode counters, and perceived
+  latency remain bounded rather than rising continuously. Record a failure with the
+  report and time of onset; the report is evidence, not a claim that an unmeasured M2
+  has passed the gate.
+
 ## Go/no-go decision
 
-Proceed beyond Ticket 14 when M01–M18 pass and the automated baseline is green. Log
+Proceed beyond Ticket 15 when M01–M19 pass and the automated baseline is green. Log
 any failure with its test ID, terminal output, a photo/screenshot if useful, and Debug
 Mode measurements.
 
