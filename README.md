@@ -14,7 +14,8 @@ Ticket 08 adds a validated, single-owner Controlling Hand Lasso interaction. Tic
 09 turns that Lasso into segmentation prompts and accepts only a safe, stable,
 pixel-accurate Target mask. Ticket 10 assigns that accepted physical Target one
 identity and begins temporal tracking from its validated pixels. Ticket 11 dissolves
-that moving Target into the frozen Clean Plate.
+that moving Target into the frozen Clean Plate. Ticket 12 preserves visible hands
+crossing the Vanish without filling the gaps between fingers.
 
 ## Prepare the pinned environment
 
@@ -145,6 +146,14 @@ shows the intentional dissolve and concise state feedback. Debug Mode additional
 labels the raw, validated, expanded, feathered, and composed mask stages.
 Use `--hand-model /path/to/hand_landmarker.task` only to select another local copy of
 the same pinned, checksummed task asset.
+
+Ticket 12 keeps a currently visible hand intact when it crosses or grips the vanished
+Target. It restores raw-frame pixels only in a conservative, feathered layer made from
+narrow finger-bone capsules and a compact palm region; it deliberately does not use a
+whole-hand convex hull. The remaining gaps between fingers therefore stay replaced by
+the Clean Plate, and the application makes no claim to synthesize fingers or body
+parts physically hidden behind the Target. Debug Mode separately outlines the tracked
+Target, hand-protection, and final protected-Vanish masks.
 
 Capture and background processing use independent capacity-one latest-value
 handoffs. If downstream work falls behind, stale frames are replaced and counted

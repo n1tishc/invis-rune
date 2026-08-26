@@ -6,13 +6,20 @@ import numpy as np
 
 from magicians_eraser.calibration import CalibrationMeasurements, CleanPlate
 from magicians_eraser.compositor import CANONICAL_FRAME_SHAPE, CompositorConfig
+from magicians_eraser.hand_observation import (
+    Handedness,
+    HandIdentity,
+    HandObservation,
+    NormalizedLandmark,
+    ObservedHand,
+)
 from magicians_eraser.target_tracking import (
     TargetTrackingConfig,
     TargetTrackingPhase,
     TargetTrackingView,
 )
 from magicians_eraser.temporal import FramePacket, MaskResult
-from magicians_eraser.vanish import VanishConfig, VanishCoordinator, VanishPhase
+from magicians_eraser.vanish import VanishConfig, VanishCoordinator, VanishPhase, VanishRender
 
 
 class VanishCoordinatorTests(unittest.TestCase):
@@ -80,6 +87,64 @@ class VanishCoordinatorTests(unittest.TestCase):
         self.assertFalse(finished.view.feathered_mask.any())
         self.assertTrue(np.array_equal(finished.view.composed_mask, scaled_mask))
 
+    def test_replay_preserves_a_hand_passing_in_front_of_the_vanished_target(self) -> None:
+        target_mask = _rectangle_mask(250, 400, 250, 400)
+        frame = _paint(_target_frame(0, target_mask), (slice(300, 460), slice(592, 608)))
+
+        rendered = _vanish(frame, target_mask, _observation(_front_hand(0.47)))
+
+        self.assertTrue(np.all(rendered.frame.bgr[350, 600] == 150))
+        self.assertTrue(np.all(rendered.frame.bgr[350, 700] == 20))
+        assert rendered.view.hand_protection_mask is not None
+        assert rendered.view.protected_vanish_mask is not None
+        self.assertTrue(rendered.view.hand_protection_mask[350, 600])
+        self.assertFalse(rendered.view.protected_vanish_mask[350, 600])
+        self.assertTrue(rendered.view.protected_vanish_mask[350, 700])
+
+    def test_replay_preserves_two_visible_hands_without_erasing_the_gap_between_them(self) -> None:
+        target_mask = _rectangle_mask(250, 400, 250, 400)
+        frame = _paint(
+            _target_frame(0, target_mask),
+            (slice(300, 460), slice(512, 528)),
+            (slice(300, 460), slice(672, 688)),
+        )
+
+        rendered = _vanish(
+            frame,
+            target_mask,
+            _observation(_front_hand(0.405, hand_id=1), _front_hand(0.53, hand_id=2)),
+        )
+
+        self.assertTrue(np.all(rendered.frame.bgr[350, 520] == 150))
+        self.assertTrue(np.all(rendered.frame.bgr[350, 680] == 150))
+        self.assertTrue(np.all(rendered.frame.bgr[350, 600] == 20))
+
+    def test_replay_gripping_target_does_not_restore_target_between_fingers(self) -> None:
+        target_mask = _rectangle_mask(250, 400, 250, 400)
+        frame = _paint(
+            _target_frame(0, target_mask),
+            (slice(300, 460), slice(542, 558)),
+            (slice(300, 460), slice(682, 698)),
+        )
+
+        rendered = _vanish(frame, target_mask, _observation(_gripping_hand()))
+
+        self.assertTrue(np.all(rendered.frame.bgr[350, 550] == 150))
+        self.assertTrue(np.all(rendered.frame.bgr[350, 690] == 150))
+        self.assertTrue(np.all(rendered.frame.bgr[350, 620] == 20))
+
+    def test_replay_without_hands_vanishes_the_entire_target(self) -> None:
+        target_mask = _rectangle_mask(250, 400, 250, 400)
+        frame = _target_frame(0, target_mask)
+
+        rendered = _vanish(frame, target_mask, None)
+
+        self.assertTrue(np.all(rendered.frame.bgr[target_mask] == 20))
+        assert rendered.view.hand_protection_mask is not None
+        assert rendered.view.protected_vanish_mask is not None
+        self.assertFalse(rendered.view.hand_protection_mask.any())
+        self.assertTrue(np.array_equal(rendered.view.protected_vanish_mask, target_mask))
+
 
 def _rectangle_mask(
     top: int, left: int, height: int, width: int
@@ -97,6 +162,16 @@ def _target_frame(
     pixels[mask] = 200
     pixels[240, 540] = 75
     return FramePacket(frame_id, 1_000_000_000 + frame_id * 100_000_000, pixels)
+
+
+def _paint(
+    frame: FramePacket,
+    *regions: tuple[slice, slice],
+) -> FramePacket:
+    pixels = frame.bgr.copy()
+    for region in regions:
+        pixels[region] = 150
+    return FramePacket(frame.frame_id, frame.captured_at_ns, pixels)
 
 
 def _tracking(
@@ -118,6 +193,83 @@ def _tracking(
         result_frame=frame,
         failure_reason=None,
         dropped_frames=0,
+    )
+
+
+def _vanish(
+    frame: FramePacket,
+    target_mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+    hand_observation: HandObservation | None,
+) -> VanishRender:
+    clean_plate = CleanPlate(
+        np.full(CANONICAL_FRAME_SHAPE, 20, dtype=np.uint8),
+        CalibrationMeasurements(0.0, 100.0, 0.0),
+    )
+    coordinator = VanishCoordinator(
+        VanishConfig(
+            dissolve_duration_ms=1,
+            compositor=CompositorConfig(mask_expansion_px=0, edge_feather_px=0),
+        )
+    )
+    coordinator.render(
+        frame,
+        _tracking(frame, target_mask),
+        clean_plate,
+        presented_at_ns=0,
+        hand_observation=hand_observation,
+    )
+    rendered = coordinator.render(
+        frame,
+        _tracking(frame, target_mask),
+        clean_plate,
+        presented_at_ns=1_000_000,
+        hand_observation=hand_observation,
+    )
+    assert rendered is not None
+    return rendered
+
+
+def _observation(*hands: ObservedHand) -> HandObservation:
+    return HandObservation(
+        source_frame_id=0,
+        source_captured_at_ns=1_000_000_000,
+        observed_at_ns=1_000_000_001,
+        hands=hands,
+    )
+
+
+def _front_hand(x: float, *, hand_id: int = 1) -> ObservedHand:
+    landmarks = [NormalizedLandmark(x, 0.68, 0.0) for _ in range(21)]
+    for index, y in zip((5, 6, 7, 8), (0.40, 0.46, 0.53, 0.63), strict=True):
+        landmarks[index] = NormalizedLandmark(x, y, 0.0)
+    return _hand(landmarks, hand_id=hand_id)
+
+
+def _gripping_hand() -> ObservedHand:
+    landmarks = [NormalizedLandmark(0.49, 0.68, 0.0) for _ in range(21)]
+    for index, x, y in (
+        (1, 0.43, 0.42),
+        (2, 0.43, 0.48),
+        (3, 0.43, 0.54),
+        (4, 0.43, 0.63),
+        (5, 0.54, 0.40),
+        (6, 0.54, 0.46),
+        (7, 0.54, 0.53),
+        (8, 0.54, 0.63),
+    ):
+        landmarks[index] = NormalizedLandmark(x, y, 0.0)
+    return _hand(landmarks)
+
+
+def _hand(landmarks: list[NormalizedLandmark], *, hand_id: int = 1) -> ObservedHand:
+    return ObservedHand(
+        hand_id=HandIdentity(hand_id),
+        handedness=Handedness.LEFT,
+        handedness_score=0.99,
+        landmarks=tuple(landmarks),
+        pinch_ratio=0.8,
+        pinching=False,
+        open_palm=False,
     )
 
 

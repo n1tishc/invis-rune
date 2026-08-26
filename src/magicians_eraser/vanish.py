@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol
+from typing import Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
 from magicians_eraser.calibration import CleanPlate
 from magicians_eraser.compositor import CleanPlateCompositor, CompositorConfig
+from magicians_eraser.hand_observation import HandObservation
+from magicians_eraser.hand_protection import HandProtectionConfig, conservative_hand_protection
 from magicians_eraser.target_tracking import TargetTrackingPhase, TargetTrackingView
 from magicians_eraser.temporal import FramePacket, TargetId, is_result_for_frame
 
@@ -23,6 +25,7 @@ class VanishPhase(Enum):
 class VanishConfig:
     dissolve_duration_ms: float = 250.0
     compositor: CompositorConfig = CompositorConfig()
+    hand_protection: HandProtectionConfig = HandProtectionConfig()
 
     def __post_init__(self) -> None:
         if self.dissolve_duration_ms <= 0:
@@ -55,6 +58,8 @@ class VanishView:
     expanded_mask: NDArray[np.bool_] | None
     feathered_mask: NDArray[np.bool_] | None
     composed_mask: NDArray[np.bool_] | None
+    hand_protection_mask: NDArray[np.bool_] | None
+    protected_vanish_mask: NDArray[np.bool_] | None
 
     @property
     def presentation_message(self) -> str | None:
@@ -89,6 +94,7 @@ class VanishCoordinatorProtocol(Protocol):
         clean_plate: CleanPlate | None,
         *,
         presented_at_ns: int,
+        hand_observation: HandObservation | None = None,
     ) -> VanishRender | None: ...
 
     def reset(self) -> None: ...
@@ -115,8 +121,9 @@ class NullVanishCoordinator:
         clean_plate: CleanPlate | None,
         *,
         presented_at_ns: int,
+        hand_observation: HandObservation | None = None,
     ) -> VanishRender | None:
-        del frame, tracking, clean_plate, presented_at_ns
+        del frame, tracking, clean_plate, presented_at_ns, hand_observation
         return None
 
     def reset(self) -> None:
@@ -152,6 +159,7 @@ class VanishCoordinator:
         clean_plate: CleanPlate | None,
         *,
         presented_at_ns: int,
+        hand_observation: HandObservation | None = None,
     ) -> VanishRender | None:
         result = tracking.result
         if (
@@ -178,6 +186,8 @@ class VanishCoordinator:
                 expanded_mask=None,
                 feathered_mask=None,
                 composed_mask=None,
+                hand_protection_mask=None,
+                protected_vanish_mask=None,
             )
             self._events.append(VanishStarted(tracking.target_id, presented_at_ns))
         if tracking.target_id != self._view.target_id:
@@ -188,6 +198,24 @@ class VanishCoordinator:
         assert compositor is not None
         assert started_at_ns is not None
         composition = compositor.compose(frame.bgr, result.mask)
+        height, width = frame.bgr.shape[:2]
+        protection = conservative_hand_protection(
+            hand_observation
+            if hand_observation is not None and hand_observation.is_for_frame(frame)
+            else None,
+            (height, width),
+            self._configuration.hand_protection,
+        )
+        protected_vanish_mask = np.ascontiguousarray(
+            composition.composed_mask & ~protection.mask
+        ).copy()
+        protected_vanish_mask.flags.writeable = False
+        protected = _restore_visible_hands(
+            composition.pixels,
+            frame.bgr,
+            composition.composed_mask,
+            protection.alpha,
+        )
         progress = min(
             1.0,
             max(0.0, (presented_at_ns - started_at_ns) / _duration_ns(self._configuration)),
@@ -206,12 +234,14 @@ class VanishCoordinator:
             expanded_mask=composition.expanded_mask,
             feathered_mask=composition.feathered_mask,
             composed_mask=composition.composed_mask,
+            hand_protection_mask=protection.mask,
+            protected_vanish_mask=protected_vanish_mask,
         )
         return VanishRender(
             frame=FramePacket(
                 frame.frame_id,
                 frame.captured_at_ns,
-                _dissolve(frame.bgr, composition.pixels, progress),
+                _dissolve(frame.bgr, protected, progress),
             ),
             view=self._view,
         )
@@ -239,6 +269,8 @@ def _idle_view(configuration: VanishConfig) -> VanishView:
         expanded_mask=None,
         feathered_mask=None,
         composed_mask=None,
+        hand_protection_mask=None,
+        protected_vanish_mask=None,
     )
 
 
@@ -259,3 +291,19 @@ def _dissolve(
         live_frame.astype(np.float32) * (1.0 - progress)
         + composited_frame.astype(np.float32) * progress
     ).astype(np.uint8)
+
+
+def _restore_visible_hands(
+    composited_frame: NDArray[np.uint8],
+    live_frame: NDArray[np.uint8],
+    composed_mask: NDArray[np.bool_],
+    protection_alpha: NDArray[np.float32],
+) -> NDArray[np.uint8]:
+    alpha = np.where(composed_mask, protection_alpha, 0.0)[..., np.newaxis]
+    return cast(
+        NDArray[np.uint8],
+        np.rint(
+            composited_frame.astype(np.float32) * (1.0 - alpha)
+            + live_frame.astype(np.float32) * alpha
+        ).astype(np.uint8),
+    )

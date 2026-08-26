@@ -522,11 +522,13 @@ class CameraSession:
                 if outcome is None:
                     continue
                 presented_at_ns = self._clock()
+                hand_observation = self._hand_observer.observation_for(outcome.frame.frame_id)
                 vanish_render = self._vanish.render(
                     outcome.frame,
                     tracking,
                     calibration.clean_plate,
                     presented_at_ns=presented_at_ns,
+                    hand_observation=hand_observation,
                 )
                 if vanish_render is not None:
                     outcome = ProcessedFrame(
@@ -536,7 +538,6 @@ class CameraSession:
                     )
                 elif self._vanish.view.requires_tracked_frame:
                     continue
-                hand_observation = self._hand_observer.observation_for(outcome.frame.frame_id)
                 diagnostics = metrics.diagnostics(
                     processed=outcome,
                     presented_at_ns=presented_at_ns,

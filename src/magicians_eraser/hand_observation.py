@@ -74,6 +74,12 @@ class HandObservation:
     def callback_ms(self) -> float:
         return (self.observed_at_ns - self.source_captured_at_ns) / 1_000_000
 
+    def is_for_frame(self, frame: FramePacket) -> bool:
+        return (
+            self.source_frame_id,
+            self.source_captured_at_ns,
+        ) == (frame.frame_id, frame.captured_at_ns)
+
 
 @dataclass(frozen=True)
 class HandObservationConfig:

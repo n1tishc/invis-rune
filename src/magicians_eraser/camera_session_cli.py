@@ -219,6 +219,11 @@ class OpenCVCameraSessionDisplay:
                 f"feathered={_mask_pixels(vanish.feathered_mask)} "
                 f"composed={_mask_pixels(vanish.composed_mask)}"
             )
+            lines.append(
+                "vanish protection "
+                f"hands={_mask_pixels(vanish.hand_protection_mask)} "
+                f"vanish={_mask_pixels(vanish.protected_vanish_mask)}"
+            )
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,
@@ -437,6 +442,8 @@ def _draw_vanish_debug(image: NDArray[np.uint8], vanish: VanishView) -> None:
         ("expanded", vanish.expanded_mask, (255, 255, 0)),
         ("feathered", vanish.feathered_mask, (255, 0, 0)),
         ("composed", vanish.composed_mask, (0, 255, 0)),
+        ("hands", vanish.hand_protection_mask, (255, 128, 0)),
+        ("protected vanish", vanish.protected_vanish_mask, (180, 0, 255)),
     )
     for _label, mask, color in masks:
         if mask is not None:

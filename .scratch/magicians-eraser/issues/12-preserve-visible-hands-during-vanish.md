@@ -4,14 +4,14 @@
 
 **Blocked by:** 11 — Vanish a moving Target.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The temporal segmenter's visible Target mask remains the primary occlusion boundary.
-- [ ] A conservative protection layer uses narrow finger-bone capsules and a compact palm region derived from current hand landmarks.
-- [ ] Protected visible-hand pixels are restored from the raw frame after Clean Plate replacement.
-- [ ] The protection layer is feathered and does not use a broad hand convex hull.
-- [ ] A hand passing in front of the Target does not develop severe missing regions.
-- [ ] A hand gripping the Target does not restore large recognizable Target regions between fingers.
-- [ ] Fingers and body parts physically hidden behind the Target are not synthesized or presented as supported behavior.
-- [ ] Debug Mode separately visualizes the tracked Target mask, conservative hand-protection mask, and final protected removal mask.
-- [ ] Recorded output tests cover hand-in-front, two visible hands, gripping, and no-hand cases and fail on severe unrelated hand erasure.
+- [x] The temporal segmenter's visible Target mask remains the primary occlusion boundary.
+- [x] A conservative protection layer uses narrow finger-bone capsules and a compact palm region derived from current hand landmarks.
+- [x] Protected visible-hand pixels are restored from the raw frame after Clean Plate replacement.
+- [x] The protection layer is feathered and does not use a broad hand convex hull.
+- [x] A hand passing in front of the Target does not develop severe missing regions.
+- [x] A hand gripping the Target does not restore large recognizable Target regions between fingers.
+- [x] Fingers and body parts physically hidden behind the Target are not synthesized or presented as supported behavior.
+- [x] Debug Mode separately visualizes the tracked Target mask, conservative hand-protection mask, and final protected removal mask.
+- [x] Recorded output tests cover hand-in-front, two visible hands, gripping, and no-hand cases and fail on severe unrelated hand erasure.
