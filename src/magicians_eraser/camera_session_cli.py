@@ -40,6 +40,12 @@ from magicians_eraser.target_acquisition import (
     TargetAcquisitionView,
     TargetMaskAcquisition,
 )
+from magicians_eraser.target_tracking import (
+    TargetTracker,
+    TargetTrackingPhase,
+    TargetTrackingView,
+)
+from magicians_eraser.temporal import FramePacket, MaskResult
 from magicians_eraser.trackers.edgetam_live import EdgeTAMLiveSegmenter
 
 
@@ -186,6 +192,19 @@ class OpenCVCameraSessionDisplay:
                     "mask rejected: "
                     + ", ".join(reason.value for reason in acquisition.rejection_reasons)
                 )
+            tracking = diagnostics.target_tracking
+            result = tracking.result
+            lines.append(
+                f"tracking={tracking.phase.value} target={tracking.target_id or 'none'} "
+                f"backend={tracking.configuration.backend_name} drops={tracking.dropped_frames}"
+            )
+            if result is not None:
+                lines.append(
+                    f"Target result frame={result.frame_id} score={result.backend_score} "
+                    f"inference={result.inference_ms:.1f} ms"
+                )
+            if tracking.failure_reason is not None:
+                lines.append(f"tracking rejected: {tracking.failure_reason.value}")
             for index, line in enumerate(lines):
                 cv2.putText(
                     displayed,
@@ -198,7 +217,8 @@ class OpenCVCameraSessionDisplay:
                     cv2.LINE_AA,
                 )
         presentation_message = (
-            diagnostics.target_acquisition.presentation_message
+            diagnostics.target_tracking.presentation_message
+            or diagnostics.target_acquisition.presentation_message
             or diagnostics.lasso.presentation_message
             or calibration_presentation_message(diagnostics)
         )
@@ -266,6 +286,11 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
                 segmenter,
                 configuration.target_acquisition,
             )
+            target_tracking = TargetTracker(
+                segmenter,
+                configuration.target_tracking,
+                close_segmenter=False,
+            )
         except Exception:
             hand_observer.close()
             raise
@@ -277,6 +302,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             )
         except Exception:
             target_acquisition.close()
+            target_tracking.close()
             hand_observer.close()
             raise
         source = LatestFrameCamera(camera)
@@ -288,6 +314,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
         except Exception:
             source.close()
             target_acquisition.close()
+            target_tracking.close()
             hand_observer.close()
             raise
         print(
@@ -303,6 +330,7 @@ def camera_main(arguments: Sequence[str] | None = None) -> int:
             display=display,
             hand_observer=hand_observer,
             target_acquisition=target_acquisition,
+            target_tracking=target_tracking,
         ).run(initial_frame=initial_frame)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"Camera session failed: {error}", file=sys.stderr)
@@ -343,10 +371,17 @@ def render_camera_frame(
     else:
         rendered = frame.frame.bgr.copy()
     _draw_lasso_trail(rendered, diagnostics.lasso.sampled_points)
-    if diagnostics.target_acquisition.accepted_mask is not None:
+    tracking_result = diagnostics.target_tracking.result
+    if tracking_result is not None and _result_matches_frame(tracking_result, frame.frame):
+        _blend_mask(rendered, tracking_result.mask, (0, 255, 0), 0.30)
+    elif (
+        diagnostics.target_tracking.phase is TargetTrackingPhase.IDLE
+        and diagnostics.target_acquisition.accepted_mask is not None
+    ):
         _blend_mask(rendered, diagnostics.target_acquisition.accepted_mask, (0, 255, 0), 0.30)
     if debug:
         _draw_acquisition_debug(rendered, diagnostics.target_acquisition)
+        _draw_tracking_debug(rendered, diagnostics.target_tracking, frame.frame)
     if debug and diagnostics.hand_debug_observation is not None:
         _draw_hand_debug_panel(rendered, diagnostics.hand_debug_observation)
     return rendered
@@ -366,6 +401,20 @@ def _draw_acquisition_debug(
             cv2.circle(image, tuple(point), 5, color, -1, cv2.LINE_AA)
     if acquisition.candidate_mask is not None:
         _draw_mask_outline(image, acquisition.candidate_mask, (255, 0, 255))
+
+
+def _draw_tracking_debug(
+    image: NDArray[np.uint8],
+    tracking: TargetTrackingView,
+    frame: FramePacket,
+) -> None:
+    result = tracking.result
+    if result is not None and _result_matches_frame(result, frame):
+        _draw_mask_outline(image, result.mask, (0, 255, 0))
+
+
+def _result_matches_frame(result: MaskResult, frame: FramePacket) -> bool:
+    return result.frame_id == frame.frame_id and result.captured_at_ns == frame.captured_at_ns
 
 
 def _blend_mask(

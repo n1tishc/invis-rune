@@ -39,6 +39,12 @@ from magicians_eraser.target_acquisition import (
     TargetMaskAcquisition,
     TargetMaskRejected,
 )
+from magicians_eraser.target_tracking import (
+    TargetInitialized,
+    TargetTracked,
+    TargetTracker,
+    TargetTrackingPhase,
+)
 from magicians_eraser.temporal import (
     FramePacket,
     MaskCandidate,
@@ -342,6 +348,124 @@ class LassoCoordinatorTests(unittest.TestCase):
             2,
         )
 
+    def test_accepted_lasso_initializes_and_tracks_one_target_identity(self) -> None:
+        owner = HandIdentity(1)
+        initial_mask = np.zeros((720, 1280), dtype=np.bool_)
+        initial_mask[250:500, 400:800] = True
+        moved_mask = np.zeros((720, 1280), dtype=np.bool_)
+        moved_mask[250:500, 500:900] = True
+        segmenter = _TrackingProposalSegmenter(initial_mask, moved_mask)
+        acquisition = TargetMaskAcquisition(
+            segmenter,
+            TargetAcquisitionConfig(stability_frame_count=3),
+        )
+        tracking = TargetTracker(segmenter, close_segmenter=False)
+        display = _LassoDisplay(quit_after=9)
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                lasso=LassoConfig(
+                    sample_distance=0.05,
+                    minimum_duration_ms=20.0,
+                    minimum_path_length=0.5,
+                    minimum_area=0.05,
+                ),
+                target_acquisition=TargetAcquisitionConfig(stability_frame_count=3),
+            ),
+            source=_TrackingPacedSource(
+                tuple(_frame(index) for index in range(9)),
+                display,
+                segmenter,
+                acquisition,
+                tracking,
+            ),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver(
+                {
+                    0: (_hand(owner, 0.2, 0.2, pinching=True),),
+                    1: (_hand(owner, 0.8, 0.2, pinching=True),),
+                    2: (_hand(owner, 0.8, 0.8, pinching=True),),
+                    3: (_hand(owner, 0.2, 0.8, pinching=False),),
+                    6: (_hand(owner, 0.2, 0.2, pinching=True),),
+                    7: (_hand(owner, 0.8, 0.2, pinching=True),),
+                }
+            ),
+            target_acquisition=acquisition,
+            target_tracking=tracking,
+        ).run()
+
+        initialized = [
+            event for event in result.target_tracking_events if isinstance(event, TargetInitialized)
+        ]
+        tracked = [
+            event for event in result.target_tracking_events if isinstance(event, TargetTracked)
+        ]
+        self.assertEqual([event.target_id for event in initialized], ["target-1"])
+        self.assertTrue(tracked)
+        self.assertTrue(all(event.target_id == "target-1" for event in tracked))
+        self.assertEqual(tracking.view.phase, TargetTrackingPhase.TRACKING)
+        self.assertEqual(sum(isinstance(event, LassoStarted) for event in result.lasso_events), 1)
+
+    def test_async_tracking_result_is_presented_with_its_own_source_frame(self) -> None:
+        owner = HandIdentity(1)
+        target_mask = np.zeros((720, 1280), dtype=np.bool_)
+        target_mask[250:500, 400:800] = True
+        segmenter = _TrackingProposalSegmenter(target_mask, target_mask)
+        acquisition = TargetMaskAcquisition(
+            segmenter,
+            TargetAcquisitionConfig(stability_frame_count=3),
+        )
+        tracking = TargetTracker(segmenter, close_segmenter=False)
+        display = _TrackingResultDisplay()
+        result = CameraSession(
+            configuration=CameraSessionConfig(
+                handoff_poll_seconds=0.001,
+                lasso=LassoConfig(
+                    sample_distance=0.05,
+                    minimum_duration_ms=20.0,
+                    minimum_path_length=0.5,
+                    minimum_area=0.05,
+                ),
+                target_acquisition=TargetAcquisitionConfig(stability_frame_count=3),
+            ),
+            source=_AcquisitionPacedSource(
+                tuple(_frame(index) for index in range(7)),
+                display,
+                segmenter,
+                acquisition,
+            ),
+            processor=IdentityFrameProcessor(),
+            display=display,
+            calibration=_ready_calibration(),
+            hand_observer=_ScriptedHandObserver(
+                {
+                    0: (_hand(owner, 0.2, 0.2, pinching=True),),
+                    1: (_hand(owner, 0.8, 0.2, pinching=True),),
+                    2: (_hand(owner, 0.8, 0.8, pinching=True),),
+                    3: (_hand(owner, 0.2, 0.8, pinching=False),),
+                }
+            ),
+            target_acquisition=acquisition,
+            target_tracking=tracking,
+        ).run()
+
+        initialized = [
+            event for event in result.target_tracking_events if isinstance(event, TargetInitialized)
+        ]
+        self.assertEqual(len(initialized), 1)
+        result_frame_id = initialized[0].result.frame_id
+        self.assertTrue(
+            any(
+                diagnostics.target_tracking.result is not None
+                and diagnostics.target_tracking.result.frame_id == frame_id == result_frame_id
+                for diagnostics, frame_id in zip(
+                    display.diagnostics, display.frame_ids, strict=True
+                )
+            )
+        )
+
     def test_acquisition_uses_the_hand_observation_for_its_exact_proposal_frame(self) -> None:
         owner = HandIdentity(1)
         target_mask = np.zeros((720, 1280), dtype=np.bool_)
@@ -527,6 +651,7 @@ class _LassoDisplay:
         self._quit_after = quit_after
         self.diagnostics: list[DisplayDiagnostics] = []
         self.rendered_frames: list[np.ndarray[tuple[int, ...], np.dtype[np.uint8]]] = []
+        self.frame_ids: list[int] = []
 
     def show(
         self,
@@ -537,6 +662,7 @@ class _LassoDisplay:
     ) -> None:
         self.diagnostics.append(diagnostics)
         self.rendered_frames.append(render_camera_frame(frame, diagnostics, debug=debug))
+        self.frame_ids.append(frame.frame.frame_id)
 
     def poll(self) -> CameraCommand:
         if len(self.diagnostics) >= self._quit_after:
@@ -615,6 +741,41 @@ class _DelayedAcquisitionPacedSource(_PacedSource):
         return super().read(timeout_seconds)
 
 
+class _TrackingPacedSource(_AcquisitionPacedSource):
+    def __init__(
+        self,
+        frames: Sequence[FramePacket],
+        display: _LassoDisplay,
+        segmenter: _TrackingProposalSegmenter,
+        acquisition: TargetMaskAcquisition,
+        tracking: TargetTracker,
+    ) -> None:
+        super().__init__(frames, display, segmenter, acquisition)
+        self._tracking_segmenter = segmenter
+        self._tracking = tracking
+
+    def read(self, timeout_seconds: float | None = None) -> FramePacket | None:
+        if self._submitted >= 6 and self._tracking.view.phase is TargetTrackingPhase.INITIALIZING:
+            return None
+        if (
+            self._submitted >= 8
+            and self._tracking.view.phase is TargetTrackingPhase.TRACKING
+            and self._tracking_segmenter.tracked_count < 1
+        ):
+            return None
+        return super().read(timeout_seconds)
+
+
+class _TrackingResultDisplay(_LassoDisplay):
+    def __init__(self) -> None:
+        super().__init__(quit_after=1_000_000)
+
+    def poll(self) -> CameraCommand:
+        if any(diagnostics.target_tracking.result is not None for diagnostics in self.diagnostics):
+            return CameraCommand.QUIT
+        return CameraCommand.CONTINUE
+
+
 class _EscapeDisplay(_LassoDisplay):
     def __init__(self) -> None:
         super().__init__(quit_after=2)
@@ -654,6 +815,51 @@ class _StableProposalSegmenter:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _TrackingProposalSegmenter(_StableProposalSegmenter):
+    def __init__(
+        self,
+        initial_mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+        moved_mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+    ) -> None:
+        super().__init__(initial_mask)
+        self._initial_mask = initial_mask
+        self._moved_mask = moved_mask
+        self._target_id: str | None = None
+        self.tracked_count = 0
+
+    def initialize(
+        self,
+        frame: FramePacket,
+        target_id: str,
+        initial_mask: np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+    ) -> MaskResult:
+        np.testing.assert_array_equal(initial_mask, self._initial_mask)
+        self._target_id = target_id
+        return MaskResult(
+            target_id,
+            frame.frame_id,
+            frame.captured_at_ns,
+            self._initial_mask,
+            0.9,
+            4.0,
+        )
+
+    def track(self, frame: FramePacket) -> MaskResult:
+        assert self._target_id is not None
+        self.tracked_count += 1
+        return MaskResult(
+            self._target_id,
+            frame.frame_id,
+            frame.captured_at_ns,
+            self._moved_mask,
+            0.8,
+            3.0,
+        )
+
+    def reset(self) -> None:
+        self._target_id = None
 
 
 if __name__ == "__main__":

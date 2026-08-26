@@ -12,7 +12,8 @@ motion-validated Clean Plate calibration before Target interaction can begin. Ti
 Ticket 07 adds asynchronous, palm-relative observation of up to two performer hands.
 Ticket 08 adds a validated, single-owner Controlling Hand Lasso interaction. Ticket
 09 turns that Lasso into segmentation prompts and accepts only a safe, stable,
-pixel-accurate Target mask.
+pixel-accurate Target mask. Ticket 10 assigns that accepted physical Target one
+identity and begins temporal tracking from its validated pixels.
 
 ## Prepare the pinned environment
 
@@ -116,7 +117,19 @@ candidate and accepted mask outlines, stability evidence, acquisition frame/drop
 counts, thresholds, and rejection reasons. Startup verifies and loads the checksummed
 local EdgeTAM checkpoint on MPS; `--inference-resolution` can select 256, 512, 768, or
 1024 (the default). Ticket 09 stops after validated-mask preview: it does not yet
-initialize temporal tracking, erase the Target, or implement Vanish or Reveal.
+erase the Target or implement Vanish or Reveal.
+
+Ticket 10 immediately assigns a successful acquisition an identity such as
+`target-1` and initializes the same local EdgeTAM temporal state from the accepted
+pixel mask. While it initializes, Presentation Mode says `Keep the Target still —
+initializing temporal tracking`; after that, the green preview follows the tracked
+Target during its initial movement. Only one Target can be active: a second Lasso is
+ignored until Reset or a failed initialization returns the session to a new Lasso
+attempt. Debug Mode reports the Target identity, EdgeTAM backend, result source-frame
+identity, mask outline, quality signal, and inference time. A result is rendered only
+on its own source frame; mismatched, stale, or unrelated results clear temporal state
+and leave the object visible. Pressing `r` clears the Target identity and temporal
+state as well as the Clean Plate.
 Use `--hand-model /path/to/hand_landmarker.task` only to select another local copy of
 the same pinned, checksummed task asset.
 
