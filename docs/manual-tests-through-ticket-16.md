@@ -32,6 +32,26 @@ Record for the run:
 - Actual capture resolution printed at startup:
 - Tester:
 
+## Manual run sheet
+
+This is the complete manual scope through Ticket 18. Mark every item before
+calling the release candidate ready; the detailed procedure and pass criteria for
+each item follow below.
+
+| Area | Required tests | Result / notes |
+| --- | --- | --- |
+| Camera, presentation, calibration | M01–M08 | |
+| Reset, hands, Lasso, acquisition, tracking | M09–M13 | |
+| Vanish, hand protection, Reveal, repeated flow | M14–M17 | |
+| Tracking Loss and live performance | M18–M19 | |
+| Explicit private fixture recording | M20 | |
+| Basic acceptance matrix (six Targets × two scenes) | M21 | |
+
+For any failure, record the test ID, exact command, date/time, commit, observed
+message, relevant Debug Mode values, and report path. Keep failed acceptance
+reports: a later pass for the same matrix cell is a rerun, not a reason to delete
+the prior evidence.
+
 ## Required tests
 
 ### M01 — Launch and Presentation Mode
@@ -502,6 +522,33 @@ Pass when:
    rerun that same Target/scene combination with a new honest assessment. The prior
    attempt remains in the report history and only the latest result is considered
    current.
+
+Use this grid while performing the matrix. Replace the example scene labels with
+the exact pair entered in the report; do not mix scene names between commands.
+
+| Target | Scene A: __________ | Scene B: __________ |
+| --- | --- | --- |
+| Mug | ☐ pass / ☐ fail | ☐ pass / ☐ fail |
+| Hardcover book | ☐ pass / ☐ fail | ☐ pass / ☐ fail |
+| Cereal box | ☐ pass / ☐ fail | ☐ pass / ☐ fail |
+| Opaque bottle | ☐ pass / ☐ fail | ☐ pass / ☐ fail |
+| Ball | ☐ pass / ☐ fail | ☐ pass / ☐ fail |
+| Remote control | ☐ pass / ☐ fail | ☐ pass / ☐ fail |
+
+Before accepting each cell as a pass, verify all of the following rather than
+relying only on the command exit code:
+
+- The run was live on camera `0`, with the selected temporal backend, two-hand
+  observation, compositor, display, and Presentation Mode.
+- Clean Plate capture, valid Lasso, validated acquisition, slow supported movement,
+  Vanish, and Reveal at the Target's current position all occurred.
+- No release blocker occurred: recognizable Target residue, wrong Target
+  reacquisition, severe hand/Calibrated Scene/unrelated-region erasure,
+  crash/deadlock, growing delay, silent download, normal-operation image retention,
+  or static fallback. Shadows and reflections alone are allowed.
+- The cumulative JSON contains non-null measurements for capture-to-display p50/p95,
+  tracker-inference p50/p95, displayed FPS, dropped-frame counts, peak memory,
+  acquisition retries, and Tracking Loss count, with no camera imagery.
 
 Pass when the report status is `complete`, with two named contrasting scenes and all
 12 current combinations passing. A command returning `1` with `Matrix status:
