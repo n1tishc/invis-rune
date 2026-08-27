@@ -53,6 +53,32 @@ message, relevant Debug Mode values, and report path. Keep failed acceptance
 reports: a later pass for the same matrix cell is a rerun, not a reason to delete
 the prior evidence.
 
+## Tomorrow's execution order
+
+Run the tests in this order. It minimizes scene changes and ensures that a failure is
+recorded at the gate where it first occurs.
+
+1. Run the five-command automated baseline above, record the run details, then perform
+   M01–M08 in a normal camera session. M05 deliberately rejects a Clean Plate; M06
+   must then be a fresh, stable acceptance.
+2. In a new stable session, perform M09–M17 in order. Keep the similar distractor
+   ready for M13 and an opaque card ready for M18.
+3. Perform M18 and M19. M19's explicit 30-second report and five-minute soak are
+   still required even though M22 also collects final performance and soak evidence.
+4. Perform M20 only when everyone visible in the recording has consented. This is the
+   privacy/recording test; ordinary tests must run without `--record-fixture`.
+5. Complete all 12 M21 cells with one unchanged basic-report path. Do not start M22
+   until that report says `complete`.
+6. Complete all 12 M22 cells with the same two scene labels. Use one cell for the
+   30-second measurement and one for the five-minute soak. Finish with the short demo
+   rehearsal in M22 step 7.
+
+Stop and record a failure immediately if the window crashes/freezes, the camera is
+not live/mirrored, a release blocker appears, normal operation creates imagery, or a
+required report is missing numerical metrics. A `blocked` matrix report is normal
+until every required current cell passes; preserve it and rerun only the failed cell
+after correcting the underlying issue.
+
 ## Required tests
 
 ### M01 — Launch and Presentation Mode
@@ -595,6 +621,26 @@ complete from a partial matrix or from an unmeasured replay.
    stress matrices, all previous attempts, numerical metrics and explicit blockers,
    but no raw frames, masks, or video. Failed cells remain current until honestly
    rerun and corrected.
+
+Use this suggested worksheet before starting. It guarantees the five required stress
+conditions are covered while reserving explicit cells for the two time-based gates.
+You may move a condition to a different cell, but update the worksheet and the
+post-run answers honestly.
+
+| Target | Scene A | Scene B |
+| --- | --- | --- |
+| Mug | Fast translation; **30-second measurement** ☐ | Rotation ☐ |
+| Hardcover book | Apparent-scale change ☐ | Complete occlusion `>0` and `≤0.5 s` ☐ |
+| Cereal box | Near-frame-boundary motion ☐ | Fast translation + rotation ☐ |
+| Opaque bottle | Apparent-scale change + near boundary ☐ | Brief complete occlusion ☐ |
+| Ball | Rotation ☐ | Apparent-scale change ☐ |
+| Remote control | Fast translation + near boundary ☐ | **Five-minute soak** ☐ |
+
+For a cell containing complete occlusion, enter the longest observed duration in
+seconds after quit. If Tracking Loss happens, confirm the safe raw view and new-Lasso
+behavior, draw that new Lasso, and finish acquisition → Vanish → Reveal before ending
+the same trial. That cell does not count toward the required 10 no-Tracking-Loss
+completions.
 
 Pass when the final report says `status: ready`. A `blocked` result is the required
 outcome whenever any basic/stress matrix cell, condition-coverage, safety/privacy,
