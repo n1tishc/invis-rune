@@ -23,7 +23,9 @@ recording during ordinary camera use. Ticket 17 replays those raw, private fixtu
 through the same camera-session coordinator with scripted interaction and temporal
 results, retaining no imagery unless the existing explicit recorder is enabled.
 Ticket 18 adds a live, 12-combination acceptance matrix: its retained report contains
-only measurements and explicit operator assessments, never camera imagery.
+only measurements and explicit operator assessments, never camera imagery. Ticket 19
+adds the matching stress matrix and final v1 readiness gate; it reports `blocked`
+until the measured stress, performance, and soak requirements all pass.
 
 ## Prepare the pinned environment
 
@@ -257,6 +259,63 @@ peak memory, acquisition retries, Tracking Loss count, pass/fail reasons, and th
 operator's safety/visual observations. It contains no raw frames, masks, or video.
 Use `--record-fixture local-recordings/...` only when a separate explicit private
 development recording is needed.
+
+## Run stress acceptance and the v1 demo
+
+Ticket 19 repeats the exact 12 Target × Calibrated Scene combinations from the
+complete Ticket 18 report, but distributes fast translation, rotation, apparent-scale
+change, complete occlusion of no more than 0.5 seconds, and near-frame-boundary
+motion across the matrix. Run one live stress trial at a time, always retaining the
+same basic report and final-report path:
+
+```bash
+.venv/bin/run-stress-acceptance \
+  --target mug \
+  --scene light-detailed \
+  --basic-report /path/to/basic-acceptance.json \
+  --report /path/to/final-acceptance.json
+```
+
+The operator answers the assessment only after the session exits. Record the longest
+complete occlusion honestly: only an occlusion greater than zero and no longer than
+0.5 seconds qualifies for the stress condition. A Tracking Loss is permitted in at
+most two current trials only when the raw view returns and a new Lasso is required;
+at least ten trials must complete without it. One passing run must measure at least
+30 seconds at 1280 × 720 with at least 15 displayed FPS and no more than 150 ms p95
+capture-to-display latency. One passing run must also be a five-minute soak with no
+growing delay, unbounded memory, crash/deadlock, or camera/model-worker leak.
+
+The final JSON embeds the retained basic and stress matrices and lists every release
+blocker explicitly. It returns `ready` only when both matrices are complete, the
+combinations match, every stress condition is covered, and the performance/soak gates
+pass. It contains no raw frames, masks, or video. Development recording remains a
+separate, explicit `--record-fixture local-recordings/...` choice.
+
+### Performer and operator guide
+
+Use the tested Apple Silicon setup only: a fixed camera on ID `0`, 1280 × 720,
+locally installed and preflighted EdgeTAM and Hand Landmarker assets, consistent
+lighting, and a detailed fixed Calibrated Scene. Supported Targets are opaque, rigid,
+non-living objects with separable outlines: mug, hardcover book, cereal box, opaque
+bottle, ball, and remote control. Do not use multiple Targets, camera motion,
+difficult materials, shadow removal, packaging, other platforms, or other after-v1
+experiments for the demo.
+
+Demo sequence: remove the Target, press `c` and wait for `Calibrated`; return the
+Target; pinch-trace a Lasso with one Controlling Hand; keep the Target still until
+acquisition/tracking complete; move it within the supported scene; let it Vanish;
+then use the separated open-palm Reveal Gesture. Use `r` after any camera, lighting,
+or Calibrated Scene change, Escape to cancel a Lasso, `d` for operator diagnostics,
+and `q` to quit. On `Tracking lost — lasso again`, do not guess or wait for automatic
+reacquisition: present the raw view, draw a new Lasso, and reacquire the Target.
+
+Presentation Mode must show only calibration, Lasso, acquisition, Vanish, Reveal,
+retry, and Tracking Loss feedback. Debug Mode is for the operator and exposes the
+effective configuration, hands, Lasso, prompts, masks, lifecycle, backend/inference
+resolution, timing, dropped frames, and rejection/loss reasons. Normal operation
+retains no camera imagery; private recording requires visible consent and the explicit
+development option above. Shadows, reflections, and refractions can remain visible;
+hidden fingers/body parts are not reconstructed.
 
 Private recordings are not shared test data. After obtaining consent from everyone
 and for every visible scene, curate one with the deliberately separate command:

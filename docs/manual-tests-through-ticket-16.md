@@ -1,7 +1,7 @@
-# Manual acceptance tests through Ticket 18
+# Manual acceptance tests through Ticket 19
 
-Use this checklist on the supported Apple Silicon Mac before proceeding beyond
-Ticket 18. It covers behavior that automated tests cannot establish reliably: the
+Use this checklist on the supported Apple Silicon Mac before declaring the v1
+prototype ready. It covers behavior that automated tests cannot establish reliably: the
 physical camera, native window, perceived mirroring and latency, calibration and
 gesture feedback, and the visual quality of the live illusion.
 
@@ -34,7 +34,7 @@ Record for the run:
 
 ## Manual run sheet
 
-This is the complete manual scope through Ticket 18. Mark every item before
+This is the complete manual scope through Ticket 19. Mark every item before
 calling the release candidate ready; the detailed procedure and pass criteria for
 each item follow below.
 
@@ -46,6 +46,7 @@ each item follow below.
 | Tracking Loss and live performance | M18–M19 | |
 | Explicit private fixture recording | M20 | |
 | Basic acceptance matrix (six Targets × two scenes) | M21 | |
+| Stress matrix, performance gate, soak, and demo readiness | M22 | |
 
 For any failure, record the test ID, exact command, date/time, commit, observed
 message, relevant Debug Mode values, and report path. Keep failed acceptance
@@ -555,9 +556,55 @@ Pass when the report status is `complete`, with two named contrasting scenes and
 blocked` is expected until that final condition holds. Do not declare Ticket 18
 complete from a partial matrix or from an unmeasured replay.
 
+### M22 — Complete stress acceptance and prepare the demo
+
+1. Complete M21 first. Keep its complete basic report as `/tmp/invis-rune-basic-acceptance.json`.
+   Use the same two Calibrated Scene labels for all of the following stress trials.
+2. Repeat all 12 Target/scene cells with:
+
+   ```bash
+   .venv/bin/run-stress-acceptance \
+     --target mug \
+     --scene light-detailed \
+     --basic-report /tmp/invis-rune-basic-acceptance.json \
+     --report /tmp/invis-rune-final-acceptance.json
+   ```
+
+3. In every trial, complete Clean Plate capture, a valid Lasso, validated acquisition,
+   Vanish, and Reveal at the current Target position. Across the 12 trials, distribute
+   all five stress conditions: fast translation, rotation, apparent-scale change,
+   complete occlusion of more than zero and no more than 0.5 seconds, and motion near
+   the frame boundary. Mark each condition only in the trial where it really occurred.
+4. For every Tracking Loss, verify the raw view returns and `Tracking lost — lasso
+   again` requires a new Lasso. Do not count it as a passing no-loss trial. At least
+   10 of the 12 current stress trials must complete without Tracking Loss.
+5. Designate at least one passing stress trial as the performance measurement. Keep it
+   active for at least 30 seconds at 1280 × 720, then enter the measured duration.
+   The report must show at least 15 displayed FPS and p95 capture-to-display at or
+   below 150 ms.
+6. Designate a passing stress trial as a five-minute soak (it can also be the
+   performance trial). Observe the beginning and end in Debug Mode, then enter at
+   least 300 seconds. Confirm no growing delay, unbounded memory, crash/deadlock, or
+   camera/model-worker leak after quit.
+7. During a separate short demo rehearsal, confirm Presentation Mode contains only
+   calibration, Lasso, acquisition, Vanish, Reveal, retry, and Tracking Loss feedback.
+   Confirm Debug Mode exposes effective configuration, hands, Lasso, prompts, masks,
+   lifecycle states, backend/inference resolution, timing, drop counters, and any
+   rejection or Tracking Loss reason.
+8. Inspect `/tmp/invis-rune-final-acceptance.json`. It must contain both basic and
+   stress matrices, all previous attempts, numerical metrics and explicit blockers,
+   but no raw frames, masks, or video. Failed cells remain current until honestly
+   rerun and corrected.
+
+Pass when the final report says `status: ready`. A `blocked` result is the required
+outcome whenever any basic/stress matrix cell, condition-coverage, safety/privacy,
+30-second performance, or five-minute soak gate is unmet. Do not claim v1 readiness
+from a replay, a partial matrix, or an unmeasured physical run.
+
 ## Go/no-go decision
 
-Proceed beyond Ticket 18 when M01–M21 pass and the automated baseline is green. Log
+Declare the v1 prototype ready only when M01–M22 pass and the automated baseline is
+green. Log
 any failure with its test ID, terminal output, a photo/screenshot if useful, and Debug
 Mode measurements.
 

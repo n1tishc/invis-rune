@@ -39,6 +39,7 @@ create-compositor-fixture = "magicians_eraser.compositor_fixture_cli:fixture_mai
 run-camera = "magicians_eraser.camera_session_cli:camera_main"
 curate-development-fixture = "magicians_eraser.fixture_curation_cli:curation_main"
 run-basic-acceptance = "magicians_eraser.basic_acceptance_cli:acceptance_main"
+run-stress-acceptance = "magicians_eraser.stress_acceptance_cli:stress_acceptance_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

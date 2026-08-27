@@ -99,29 +99,17 @@ def evaluate_basic_trial(
 ) -> BasicTrialResult:
     """Evaluate one live camera session plus its explicit operator observations."""
 
-    failure_reasons = _trial_failure_reasons(result, observation, configuration)
+    failure_reasons = complete_illusion_failure_reasons(
+        result,
+        configuration,
+        require_tracking_loss_free=True,
+    ) + basic_observation_failure_reasons(observation)
     return BasicTrialResult(
         target=target,
         calibrated_scene=calibrated_scene,
         status="passed" if not failure_reasons else "failed",
         failure_reasons=tuple(failure_reasons),
-        metrics=BasicTrialMetrics(
-            capture_to_display_ms=result.stage_timings.capture_to_display_ms,
-            displayed_fps=result.displayed_fps,
-            tracker_inference_ms=result.stage_timings.temporal_inference_ms,
-            dropped_capture_frames=result.dropped_capture_frames,
-            dropped_processing_frames=result.dropped_processing_frames,
-            dropped_display_frames=result.dropped_display_frames,
-            dropped_tracking_frames=result.dropped_tracking_frames,
-            dropped_hand_frames=result.dropped_hand_frames,
-            peak_process_memory_bytes=result.peak_process_memory_bytes,
-            acquisition_retries=sum(
-                isinstance(event, TargetMaskRejected) for event in result.target_acquisition_events
-            ),
-            tracking_loss_count=sum(
-                isinstance(event, TrackingLost) for event in result.vanish_events
-            ),
-        ),
+        metrics=metrics_from_session_result(result),
         observation=observation,
     )
 
@@ -213,6 +201,22 @@ def load_basic_acceptance_report(path: Path) -> BasicAcceptanceReport:
     return build_basic_acceptance_report(attempts)
 
 
+def basic_observation_from_document(document: object) -> BasicTrialObservation:
+    """Decode a saved operator observation for another acceptance report."""
+
+    if not isinstance(document, dict):
+        raise ValueError("basic acceptance observation must be an object")
+    return _observation_from_document(document)
+
+
+def basic_metrics_from_document(document: object) -> BasicTrialMetrics:
+    """Decode shared numerical evidence from a persisted acceptance report."""
+
+    if not isinstance(document, dict):
+        raise ValueError("basic acceptance metrics must be an object")
+    return _metrics_from_document(document)
+
+
 def prompt_basic_trial_observation() -> BasicTrialObservation:
     """Collect the operator's assessment only after its live trial has finished."""
 
@@ -247,11 +251,14 @@ def prompt_basic_trial_observation() -> BasicTrialObservation:
     return BasicTrialObservation(contrasting_scene_pair=scene_pair, **answers)
 
 
-def _trial_failure_reasons(
+def complete_illusion_failure_reasons(
     result: CameraSessionResult,
-    observation: BasicTrialObservation,
     configuration: CameraSessionConfig,
+    *,
+    require_tracking_loss_free: bool,
 ) -> list[str]:
+    """Return observable lifecycle/configuration failures for one live illusion flow."""
+
     failures: list[str] = []
     required_events = (
         (CleanPlateCaptured, "Clean Plate capture did not complete", result.events),
@@ -274,8 +281,17 @@ def _trial_failure_reasons(
         failures.append("selected temporal backend was not MPS")
     if configuration.target_tracking.backend_name != "edgetam":
         failures.append("selected temporal backend was not EdgeTAM")
-    if any(isinstance(event, TrackingLost) for event in result.vanish_events):
+    if require_tracking_loss_free and any(
+        isinstance(event, TrackingLost) for event in result.vanish_events
+    ):
         failures.append("Tracking Loss occurred")
+    return failures
+
+
+def basic_observation_failure_reasons(observation: BasicTrialObservation) -> list[str]:
+    """Return operator-observed basic safety and visual failures."""
+
+    failures: list[str] = []
     required_observations = (
         (observation.live_m2_webcam, "trial did not use the live M2 webcam"),
         (observation.two_hand_observation, "two-hand observation was not used"),
@@ -309,6 +325,26 @@ def _trial_failure_reasons(
     )
     failures.extend(message for observed, message in release_blockers if observed)
     return failures
+
+
+def metrics_from_session_result(result: CameraSessionResult) -> BasicTrialMetrics:
+    """Extract the numerical evidence shared by basic and stress acceptance trials."""
+
+    return BasicTrialMetrics(
+        capture_to_display_ms=result.stage_timings.capture_to_display_ms,
+        displayed_fps=result.displayed_fps,
+        tracker_inference_ms=result.stage_timings.temporal_inference_ms,
+        dropped_capture_frames=result.dropped_capture_frames,
+        dropped_processing_frames=result.dropped_processing_frames,
+        dropped_display_frames=result.dropped_display_frames,
+        dropped_tracking_frames=result.dropped_tracking_frames,
+        dropped_hand_frames=result.dropped_hand_frames,
+        peak_process_memory_bytes=result.peak_process_memory_bytes,
+        acquisition_retries=sum(
+            isinstance(event, TargetMaskRejected) for event in result.target_acquisition_events
+        ),
+        tracking_loss_count=sum(isinstance(event, TrackingLost) for event in result.vanish_events),
+    )
 
 
 def _matrix_blockers(current_trials: tuple[BasicTrialResult, ...]) -> tuple[str, ...]:
